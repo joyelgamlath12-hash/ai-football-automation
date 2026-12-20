@@ -1,70 +1,125 @@
-
+import json
 import os
-import requests
+import re
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
-RSS_FEEDS = {
-    "BBC Football": "https://feeds.bbci.co.uk/sport/football/rss.xml",
-    "ESPN Football": "https://www.espn.com/espn/rss/soccer/news"
+import requests
+
+FEEDS = {
+    "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
+    "ESPN Soccer": "https://www.espn.com/espn/rss/soccer/news",
+    "Sky Sports Football": "https://www.skysports.com/rss/12040",
 }
 
-def get_football_news():
-    news = []
+HEADERS = {"User-Agent": "AI-Football-Automation/1.0"}
+KEYWORDS = (
+    "premier league", "la liga", "champions league", "europa league",
+    "conference league", "bundesliga", "serie a", "ligue 1", "world cup",
+    "football", "soccer", "transfer", "goal", "manager", "uefa", "fifa",
+    "arsenal", "chelsea", "liverpool", "manchester", "barcelona",
+    "real madrid", "bayern", "psg", "inter", "milan",
+)
 
-    for source, url in RSS_FEEDS.items():
+def clean_html(value):
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    return re.sub(r"\s+", " ", value).strip()
+
+def parse_date(value):
+    if not value:
+        return ""
+    try:
+        dt = parsedate_to_datetime(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        return value
+
+def is_football_story(title, description):
+    text = (title + " " + description).lower()
+    return any(word in text for word in KEYWORDS)
+
+def collect_news():
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    collected, failures = [], []
+
+    for source, url in FEEDS.items():
         try:
-            response = requests.get(url, timeout=20)
+            response = session.get(url, timeout=25)
             response.raise_for_status()
-
             root = ET.fromstring(response.content)
 
-            for item in root.findall(".//item")[:10]:
-                title = item.findtext("title", default="No title")
-                link = item.findtext("link", default="")
-                description = item.findtext("description", default="")
+            for item in root.findall(".//item"):
+                title = clean_html(item.findtext("title", "Untitled"))
+                link = (item.findtext("link", "") or "").strip()
+                description = clean_html(item.findtext("description", ""))
+                published = parse_date(item.findtext("pubDate", ""))
 
-                news.append({
-                    "source": source,
-                    "title": title,
-                    "link": link,
-                    "description": description
-                })
+                if title and is_football_story(title, description):
+                    collected.append({
+                        "source": source,
+                        "title": title,
+                        "description": description,
+                        "link": link,
+                        "published": published,
+                    })
+        except (requests.RequestException, ET.ParseError, ValueError) as exc:
+            failures.append(f"{source}: {exc}")
+            print(f"Feed warning - {source}: {exc}")
 
-        except Exception as error:
-            print(f"{source} error: {error}")
+    unique = {}
+    for item in collected:
+        unique[item["link"] or item["title"].lower()] = item
+    return list(unique.values()), failures
 
-    return news
+def write_reports(items, failures):
+    os.makedirs("output", exist_ok=True)
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y-%m-%d_%H-%M-UTC")
+    markdown_path = f"output/football-report-{stamp}.md"
+    json_path = f"output/football-report-{stamp}.json"
 
+    with open(markdown_path, "w", encoding="utf-8") as file:
+        file.write("# Football News Briefing\n\n")
+        file.write(f"Generated: {now.isoformat()}\n\n")
+        file.write(f"Stories collected: {len(items)}\n\n")
+        if not items:
+            file.write("No matching football stories were returned by the feeds.\n\n")
+        for index, item in enumerate(items, 1):
+            file.write(f"## {index}. {item['title']}\n\n")
+            file.write(f"**Source:** {item['source']}  \n")
+            file.write(f"**Published:** {item['published'] or 'Not supplied'}\n\n")
+            if item["description"]:
+                file.write(item["description"] + "\n\n")
+            if item["link"]:
+                file.write(f"[Read original report]({item['link']})\n\n")
+            file.write("---\n\n")
+        if failures:
+            file.write("## Feed warnings\n\n")
+            for failure in failures:
+                file.write(f"- {failure}\n")
+
+    with open(json_path, "w", encoding="utf-8") as file:
+        json.dump({
+            "generated_at": now.isoformat(),
+            "count": len(items),
+            "feed_warnings": failures,
+            "stories": items,
+        }, file, ensure_ascii=False, indent=2)
+
+    print(f"Football stories collected: {len(items)}")
+    print(f"Markdown report: {markdown_path}")
+    print(f"JSON report: {json_path}")
 
 def main():
-    print("AI FOOTBALL AUTOMATION STARTED")
-
-    news = get_football_news()
-
-    os.makedirs("output", exist_ok=True)
-
-    filename = datetime.now().strftime(
-        "output/football_%Y-%m-%d_%H-%M.md"
-    )
-
-    with open(filename, "w", encoding="utf-8") as file:
-        file.write("# AI Football News Report\n\n")
-
-        file.write(
-            f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n"
-        )
-
-        for index, item in enumerate(news, 1):
-            file.write(f"## {index}. {item['title']}\n\n")
-            file.write(f"Source: {item['source']}\n\n")
-            file.write(f"{item['description']}\n\n")
-            file.write(f"Link: {item['link']}\n\n")
-            file.write("---\n\n")
-
-    print(f"Collected {len(news)} news items.")
-    print(f"Report saved: {filename}")
-
+    print("Starting zero-cost football news automation...")
+    stories, failures = collect_news()
+    write_reports(stories, failures)
+    if not stories:
+        print("No stories collected. Check feed availability in the workflow log.")
 
 if __name__ == "__main__":
     main()
