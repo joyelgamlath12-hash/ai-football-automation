@@ -1,0 +1,36 @@
+name: AI Football Automation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  football-automation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Run football automation
+        run: python main.py
+
+      - name: Upload football reports and content packs
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: football-reports
+          path: output/
+          if-no-files-found: ignore
+          retention-days: 7
