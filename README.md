@@ -1,15 +1,17 @@
-# AI Football Automation
+# AI Football Automation — Version 3
 
-A zero-cost starter that runs on GitHub Actions and collects football news, then creates structured reports and short-form social content drafts.
+A zero-cost GitHub Actions workflow that collects football RSS news and creates categorized reports and short-form content drafts.
 
-## What works now
+## Version 3 features
 
-- Manual run from the Actions tab and scheduled run every six hours (UTC).
 - Collects RSS stories from BBC Sport, ESPN Soccer and Sky Sports Football.
-- Removes duplicate stories and writes Markdown and JSON news reports.
-- Creates Markdown and JSON content packs for each story, including a suggested 30-second vertical video script, caption and hashtags.
-- Saves generated files as a downloadable GitHub Actions artifact for seven days.
-- Requires no paid API key or server.
+- Removes duplicate stories.
+- Classifies stories as match results, previews/predictions, or general football news/analysis using transparent text rules.
+- Detects a score pattern when it appears in the RSS headline or description. It does not guess which team the score belongs to.
+- Creates Markdown and JSON reports.
+- Creates a 30-second vertical video script in three 10-second segments, social captions and hashtags.
+- Uploads the output folder as a GitHub Actions artifact for seven days.
+- Uses no paid API key or server.
 
 ## Run it
 
@@ -17,18 +19,18 @@ A zero-cost starter that runs on GitHub Actions and collects football news, then
 2. Select **AI Football Automation**.
 3. Click **Run workflow** and confirm.
 4. Open the completed run and download the **football-reports** artifact.
-5. Open `content-pack-*.md` for the video script and social caption drafts.
+5. Open `football-report-*.md` and `content-pack-*.md`.
 
 ## Important limitations
 
-The content pack is generated with Python templates from RSS headlines and descriptions. It is **not** connected to a large-language-model AI, a verified match-data feed, or actual match-event analysis. It may not contain final scores, scorers or reliable timelines. Always check the linked original report before publishing.
+The classification and score detection are rule-based. They are not a large-language-model AI, verified match-data feed, or tactical/event analysis. RSS descriptions may omit details or contain ambiguous score text. Team order, scorers, goal times and match facts must be checked against the linked original report before publishing.
 
 This workflow does not generate video files, voiceovers, download broadcast footage, or publish to YouTube, Facebook or Instagram. Those are later stages. Platform publishing requires eligible accounts, app permissions and access tokens. Store credentials only in **Settings → Secrets and variables → Actions**, never in source code.
 
-For highlights, use footage you own or are licensed to publish. This workflow does not download copyrighted match broadcasts. GitHub Actions is scheduled job hosting, not an always-on server; scheduled runs may be delayed and usage is subject to GitHub plan limits.
+Use footage you own or are licensed to publish. Do not present AI-generated scenes as authentic match footage. GitHub Actions is scheduled job hosting, not an always-on server; scheduled runs may be delayed and usage is subject to GitHub plan limits.
 
 ## Project files
 
-- `main.py` — RSS collection, news reports and content-pack drafts.
+- `main.py` — RSS collection, categorization, reports and content-pack drafts.
 - `requirements.txt` — Python dependency list.
 - `.github/workflows/football.yml` — scheduled GitHub Actions workflow.
