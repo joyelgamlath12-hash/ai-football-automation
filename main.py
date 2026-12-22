@@ -8,13 +8,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-VERSION = 4
+VERSION = "4.1"
 FEEDS = {
     "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
     "ESPN Soccer": "https://www.espn.com/espn/rss/soccer/news",
     "Sky Sports Football": "https://www.skysports.com/rss/12040",
 }
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.0)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.1)"}
 
 # Strong football signals only. Generic words such as "manager", "goal" or
 # "transfer" are deliberately not sufficient on their own.
@@ -34,6 +34,17 @@ CLUB_SIGNALS = (
     "napoli", "roma", "ajax", "celtic", "rangers", "benfica", "porto",
     "sporting cp", "al-nassr", "al hilal",
 )
+
+# Exclude obvious non-football coverage before positive keyword matching.
+NON_FOOTBALL_TERMS = (
+    "darts", "pdc world", "premier league darts", "cricket", "ipl ",
+    "indian premier league", "test match", "t20", "one-day international",
+    "rugby", "six nations", "formula 1", "f1 grand prix", "motogp",
+    "tennis", "wimbledon", "atp tour", "wta tour", "snooker", "boxing",
+    "ufc", "mma", "nba", "nfl", "super bowl", "golf", "pga tour",
+    "olympics", "badminton",
+)
+
 PREVIEW_TERMS = (
     "preview", "prediction", "predicts", "predictions", "team news",
     "build-up", "build up", "kick-off", "kickoff", "will face", "set to face",
@@ -66,6 +77,8 @@ def parse_date(value):
 
 def is_football_story(title, description):
     content = f" {title} {description} ".lower()
+    if any(term in content for term in NON_FOOTBALL_TERMS):
+        return False
     return (
         any(term in content for term in FOOTBALL_SIGNALS)
         or any(term in content for term in CLUB_SIGNALS)
@@ -74,12 +87,12 @@ def is_football_story(title, description):
 
 def classify_story(title, description):
     content = f" {title} {description} ".lower()
-    # Preview language takes priority to avoid classifying predictions as results.
-    if any(term in content for term in PREVIEW_TERMS):
+    preview_context = any(term in content for term in PREVIEW_TERMS)
+    result_context = any(term in content for term in RESULT_TERMS)
+    has_score_in_title = bool(SCORE_RE.search(title))
+    if preview_context and not has_score_in_title:
         return "preview_prediction"
-    if SCORE_RE.search(title) or SCORE_RE.search(description):
-        return "match_result"
-    if any(term in content for term in RESULT_TERMS):
+    if has_score_in_title or result_context:
         return "match_result"
     return "football_news_analysis"
 
