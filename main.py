@@ -8,21 +8,20 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-VERSION = "4.1"
+VERSION = "4.2"
+TOP_CONTENT_PACKS = 10
 FEEDS = {
     "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
-    "ESPN Soccer": "https://www.espn.com/espn/rss/soccer/news",
+    "The Guardian Football": "https://www.theguardian.com/football/rss",
     "Sky Sports Football": "https://www.skysports.com/rss/12040",
 }
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.1)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.2)"}
 
-# Strong football signals only. Generic words such as "manager", "goal" or
-# "transfer" are deliberately not sufficient on their own.
 FOOTBALL_SIGNALS = (
     "football", "soccer", "premier league", "champions league", "europa league",
     "conference league", "la liga", "bundesliga", "serie a", "ligue 1",
     "fa cup", "carabao cup", "efl cup", "world cup", "women's super league",
-    "uefa", "fifa", "afcon", "copa america", "mls",
+    "uefa", "fifa", "afcon", "copa america", "mls", "world cup qualifiers",
 )
 CLUB_SIGNALS = (
     "arsenal", "chelsea", "liverpool", "manchester united", "manchester city",
@@ -32,36 +31,34 @@ CLUB_SIGNALS = (
     "athletic club", "bayern munich", "borussia dortmund", "bayer leverkusen",
     "paris saint-germain", "psg", "inter milan", "ac milan", "juventus",
     "napoli", "roma", "ajax", "celtic", "rangers", "benfica", "porto",
-    "sporting cp", "al-nassr", "al hilal",
+    "sporting cp", "al-nassr", "al hilal", "inter miami",
 )
-
-# Exclude obvious non-football coverage before positive keyword matching.
 NON_FOOTBALL_TERMS = (
     "darts", "pdc world", "premier league darts", "cricket", "ipl ",
     "indian premier league", "test match", "t20", "one-day international",
     "rugby", "six nations", "formula 1", "f1 grand prix", "motogp",
     "tennis", "wimbledon", "atp tour", "wta tour", "snooker", "boxing",
     "ufc", "mma", "nba", "nfl", "super bowl", "golf", "pga tour",
-    "olympics", "badminton",
+    "olympics", "badminton", "gardening", "choir", "walking group",
 )
-
 PREVIEW_TERMS = (
     "preview", "prediction", "predicts", "predictions", "team news",
     "build-up", "build up", "kick-off", "kickoff", "will face", "set to face",
+    "fixture", "fixtures", "schedule", "upcoming match",
 )
-RESULT_TERMS = (
-    " beat ", " beats ", " defeated ", " defeat ", " draw ", " drew ",
-    " wins ", " won ", " equaliser", " equalizer", " thrash", " comeback",
-    "full-time", "full time",
-)
+# A score is only considered a match score when it appears in the headline.
 SCORE_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[-–:]\s*(\d{1,2})(?!\d)")
-
+RESULT_PATTERNS = (
+    re.compile(r"\b(?:beat|beats|defeated|thrashed|edge(?:d)?|overcame)\b", re.I),
+    re.compile(r"\b(?:draw|drew)\b", re.I),
+    re.compile(r"\b(?:win|wins|won)\b", re.I),
+    re.compile(r"\b(?:lose|loses|lost|defeat|defeats)\b", re.I),
+)
 
 def clean_text(value):
     value = re.sub(r"<[^>]+>", " ", value or "")
     value = re.sub(r"&nbsp;|&#160;", " ", value, flags=re.I)
     return re.sub(r"\s+", " ", value).strip()
-
 
 def parse_date(value):
     if not value:
@@ -74,40 +71,45 @@ def parse_date(value):
     except (TypeError, ValueError, OverflowError):
         return value
 
-
 def is_football_story(title, description):
-    content = f" {title} {description} ".lower()
-    if any(term in content for term in NON_FOOTBALL_TERMS):
+    title_text = f" {title.lower()} "
+    full_text = f" {title} {description} ".lower()
+    # Exclusions take priority, including when a club name is mentioned in passing.
+    if any(term in full_text for term in NON_FOOTBALL_TERMS):
         return False
+    # Prefer a clear football signal in the headline. A known club name in the
+    # headline is also accepted; description-only club mentions are not enough.
     return (
-        any(term in content for term in FOOTBALL_SIGNALS)
-        or any(term in content for term in CLUB_SIGNALS)
+        any(term in title_text for term in FOOTBALL_SIGNALS)
+        or any(term in title_text for term in CLUB_SIGNALS)
     )
 
-
 def classify_story(title, description):
-    content = f" {title} {description} ".lower()
-    preview_context = any(term in content for term in PREVIEW_TERMS)
-    result_context = any(term in content for term in RESULT_TERMS)
-    has_score_in_title = bool(SCORE_RE.search(title))
-    if preview_context and not has_score_in_title:
+    title_text = f" {title.lower()} "
+    if SCORE_RE.search(title):
+        return "match_result"
+    if any(term in title_text for term in PREVIEW_TERMS):
         return "preview_prediction"
-    if has_score_in_title or result_context:
+    # Avoid classifying general articles as results based on description wording.
+    # Require a result verb in the headline and a football team/competition signal.
+    has_team_signal = (
+        any(term in title_text for term in CLUB_SIGNALS)
+        or any(term in title_text for term in FOOTBALL_SIGNALS)
+    )
+    if has_team_signal and any(pattern.search(title) for pattern in RESULT_PATTERNS):
         return "match_result"
     return "football_news_analysis"
 
-
 def extract_score(title, description):
-    match = SCORE_RE.search(title) or SCORE_RE.search(description)
+    match = SCORE_RE.search(title)
     if not match:
         return None
     return {
         "first_number": int(match.group(1)),
         "second_number": int(match.group(2)),
         "raw": match.group(0),
-        "warning": "Team order and home/away meaning are not inferred.",
+        "warning": "Headline score pattern only; team order and home/away meaning are not inferred.",
     }
-
 
 def normalize_link(link):
     link = (link or "").strip()
@@ -115,7 +117,6 @@ def normalize_link(link):
         return ""
     parts = urlsplit(link)
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
-
 
 def collect_news():
     session = requests.Session()
@@ -128,12 +129,11 @@ def collect_news():
         try:
             response = session.get(url, timeout=20)
             response.raise_for_status()
-            # Some feeds may return HTML or malformed XML. Record the issue and continue.
             root = ET.fromstring(response.content)
             items = root.findall(".//item")
             if not items:
                 status["status"] = "empty"
-            for item in items[:40]:
+            for item in items[:50]:
                 status["items_seen"] += 1
                 title = clean_text(item.findtext("title", ""))
                 description = clean_text(item.findtext("description", ""))
@@ -144,11 +144,8 @@ def collect_news():
                     continue
                 status["football_items"] += 1
                 collected.append({
-                    "source": source,
-                    "title": title,
-                    "description": description,
-                    "link": link,
-                    "published": published,
+                    "source": source, "title": title, "description": description,
+                    "link": link, "published": published,
                     "category": classify_story(title, description),
                     "score_detected": extract_score(title, description),
                 })
@@ -165,27 +162,33 @@ def collect_news():
             unique[key] = item
     return list(unique.values()), feed_status
 
+def date_sort_key(item):
+    try:
+        return datetime.fromisoformat(item.get("published", "").replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+def select_top_stories(items, limit=TOP_CONTENT_PACKS):
+    # Transparent selection: newest RSS publication time first; source order breaks ties.
+    return sorted(items, key=date_sort_key, reverse=True)[:limit]
 
 def build_content_pack(item):
     title = item["title"]
     body = item["description"] or "Check the original report for confirmed details."
     category = item["category"]
     if category == "match_result":
-        hook = f"Full-time football update: {title}"
+        hook = f"Match result update: {title}"
         close = "Check the original source for complete match details. Follow for more football updates."
     elif category == "preview_prediction":
-        hook = f"Match preview: {title}"
+        hook = f"Upcoming match preview: {title}"
         close = "This is a preview, not a final result. Follow for more football updates."
     else:
-        hook = f"Football news: {title}"
+        hook = f"Football news update: {title}"
         close = "Follow for more football news and updates."
 
     return {
-        "source": item["source"],
-        "title": title,
-        "source_url": item["link"],
-        "published": item["published"],
-        "category": category,
+        "source": item["source"], "title": title, "source_url": item["link"],
+        "published": item["published"], "category": category,
         "score_detected": item["score_detected"],
         "video_format": "Vertical 9:16 short, suggested duration 30 seconds",
         "script_segments": [
@@ -201,7 +204,6 @@ def build_content_pack(item):
         ),
     }
 
-
 def write_reports(items, feed_status):
     os.makedirs("output", exist_ok=True)
     now = datetime.now(timezone.utc)
@@ -211,7 +213,8 @@ def write_reports(items, feed_status):
         "preview_prediction": sum(x["category"] == "preview_prediction" for x in items),
         "football_news_analysis": sum(x["category"] == "football_news_analysis" for x in items),
     }
-    packs = [build_content_pack(item) for item in items]
+    selected = select_top_stories(items)
+    packs = [build_content_pack(item) for item in selected]
     report_md = f"output/football-report-v{VERSION}-{stamp}.md"
     report_json = f"output/football-report-v{VERSION}-{stamp}.json"
     pack_md = f"output/content-pack-v{VERSION}-{stamp}.md"
@@ -224,7 +227,7 @@ def write_reports(items, feed_status):
         f.write("## Category summary\n\n")
         for name, count in counts.items():
             f.write(f"- {name.replace('_', ' ').title()}: {count}\n")
-        f.write("\n> Classification is rule-based and must be checked before publishing.\n\n")
+        f.write("\n> Classification is headline-led and rule-based. Review before publishing.\n\n")
         f.write("## Feed health\n\n")
         for feed in feed_status:
             f.write(f"- **{feed['source']}**: {feed['status']}; "
@@ -240,8 +243,7 @@ def write_reports(items, feed_status):
             f.write(f"- Category: {item['category']}\n")
             f.write(f"- Published: {item['published'] or 'Not supplied'}\n")
             if item["score_detected"]:
-                f.write(f"- Score pattern: `{item['score_detected']['raw']}` "
-                        "(team order not inferred)\n")
+                f.write(f"- Headline score pattern: `{item['score_detected']['raw']}` (team order not inferred)\n")
             if item["description"]:
                 f.write(f"\n{item['description']}\n")
             if item["link"]:
@@ -257,7 +259,8 @@ def write_reports(items, feed_status):
 
     with open(pack_md, "w", encoding="utf-8") as f:
         f.write(f"# Football Shorts Content Pack — Version {VERSION}\n\n")
-        f.write("> Drafts are generated from RSS text. Fact-check before publishing.\n\n")
+        f.write(f"Selected **{len(packs)}** newest stories from {len(items)} collected football stories.\n\n")
+        f.write("> Selection is based on RSS publication time, not an AI quality ranking. Drafts require fact-checking.\n\n")
         for i, pack in enumerate(packs, 1):
             f.write(f"## {i}. {pack['title']}\n\n")
             f.write(f"**Category:** {pack['category']}  \n")
@@ -273,15 +276,16 @@ def write_reports(items, feed_status):
 
     with open(pack_json, "w", encoding="utf-8") as f:
         json.dump({"version": VERSION, "generated_at": now.isoformat(),
+                   "selected_count": len(packs), "selection_rule": "newest RSS publication time",
                    "content_packs": packs}, f, ensure_ascii=False, indent=2)
 
     print(f"V{VERSION} football stories collected: {len(items)}")
+    print(f"Content packs selected: {len(packs)} (newest first)")
     print("Category counts: " + json.dumps(counts))
     print("Feed status: " + json.dumps(feed_status))
     print("Generated files:")
     for path in (report_md, report_json, pack_md, pack_json):
         print(f" - {path}")
-
 
 def main():
     print(f"Starting AI Football Automation V{VERSION}...")
@@ -289,7 +293,6 @@ def main():
     write_reports(items, feed_status)
     if not items:
         print("WARNING: No football stories collected. Check feed status above.")
-
 
 if __name__ == "__main__":
     main()
