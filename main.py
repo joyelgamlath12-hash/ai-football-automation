@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from difflib import SequenceMatcher
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -8,14 +9,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-VERSION = "4.2"
+VERSION = "4.3"
 TOP_CONTENT_PACKS = 10
 FEEDS = {
     "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
-    "The Guardian Football": "https://www.theguardian.com/football/rss",
     "Sky Sports Football": "https://www.skysports.com/rss/12040",
 }
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.2)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.3)"}
 
 FOOTBALL_SIGNALS = (
     "football", "soccer", "premier league", "champions league", "europa league",
@@ -25,7 +25,7 @@ FOOTBALL_SIGNALS = (
 )
 CLUB_SIGNALS = (
     "arsenal", "chelsea", "liverpool", "manchester united", "manchester city",
-    "tottenham", "newcastle united", "aston villa", "everton", "west ham",
+    "tottenham", "newcastle united", "aston villa", "villa", "everton", "west ham",
     "brighton", "crystal palace", "nottingham forest", "fulham", "brentford",
     "leeds united", "sunderland", "barcelona", "real madrid", "atletico madrid",
     "athletic club", "bayern munich", "borussia dortmund", "bayer leverkusen",
@@ -41,18 +41,21 @@ NON_FOOTBALL_TERMS = (
     "ufc", "mma", "nba", "nfl", "super bowl", "golf", "pga tour",
     "olympics", "badminton", "gardening", "choir", "walking group",
 )
+LOW_VALUE_HEADLINE_TERMS = (
+    "football daily", "football weekly", "women's football weekly",
+    "podcast", "radio 5 live", "team of the week",
+)
 PREVIEW_TERMS = (
     "preview", "prediction", "predicts", "predictions", "team news",
     "build-up", "build up", "kick-off", "kickoff", "will face", "set to face",
     "fixture", "fixtures", "schedule", "upcoming match",
 )
-# A score is only considered a match score when it appears in the headline.
 SCORE_RE = re.compile(r"(?<!\d)(\d{1,2})\s*[-–:]\s*(\d{1,2})(?!\d)")
+# Keep only strong outcome verbs. Generic "win"/"defeat" wording can appear
+# in interviews and opinion headlines and is not sufficient on its own.
 RESULT_PATTERNS = (
-    re.compile(r"\b(?:beat|beats|defeated|thrashed|edge(?:d)?|overcame)\b", re.I),
-    re.compile(r"\b(?:draw|drew)\b", re.I),
-    re.compile(r"\b(?:win|wins|won)\b", re.I),
-    re.compile(r"\b(?:lose|loses|lost|defeat|defeats)\b", re.I),
+    re.compile(r"\b(?:beat|beats|defeated|thrashed|edged|overcame)\b", re.I),
+    re.compile(r"\b(?:draw|drew|defeat|defeats|lost)\b", re.I),
 )
 
 def clean_text(value):
@@ -74,11 +77,10 @@ def parse_date(value):
 def is_football_story(title, description):
     title_text = f" {title.lower()} "
     full_text = f" {title} {description} ".lower()
-    # Exclusions take priority, including when a club name is mentioned in passing.
     if any(term in full_text for term in NON_FOOTBALL_TERMS):
         return False
-    # Prefer a clear football signal in the headline. A known club name in the
-    # headline is also accepted; description-only club mentions are not enough.
+    if any(term in title_text for term in LOW_VALUE_HEADLINE_TERMS):
+        return False
     return (
         any(term in title_text for term in FOOTBALL_SIGNALS)
         or any(term in title_text for term in CLUB_SIGNALS)
@@ -90,13 +92,12 @@ def classify_story(title, description):
         return "match_result"
     if any(term in title_text for term in PREVIEW_TERMS):
         return "preview_prediction"
-    # Avoid classifying general articles as results based on description wording.
-    # Require a result verb in the headline and a football team/competition signal.
-    has_team_signal = (
-        any(term in title_text for term in CLUB_SIGNALS)
-        or any(term in title_text for term in FOOTBALL_SIGNALS)
-    )
-    if has_team_signal and any(pattern.search(title) for pattern in RESULT_PATTERNS):
+    mentioned_teams = [club for club in CLUB_SIGNALS if club in title_text]
+    has_competition = any(term in title_text for term in FOOTBALL_SIGNALS)
+    # Require at least two identifiable clubs, or a club plus a strong
+    # competition signal, before interpreting a strong outcome verb as a result.
+    enough_context = len(mentioned_teams) >= 2 or (len(mentioned_teams) >= 1 and has_competition)
+    if enough_context and any(pattern.search(title) for pattern in RESULT_PATTERNS):
         return "match_result"
     return "football_news_analysis"
 
@@ -117,6 +118,15 @@ def normalize_link(link):
         return ""
     parts = urlsplit(link)
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
+
+def title_key(title):
+    return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+
+def token_similarity(a, b):
+    ta, tb = set(title_key(a).split()), set(title_key(b).split())
+    if not ta or not tb:
+        return 0.0
+    return len(ta & tb) / len(ta | tb)
 
 def collect_news():
     session = requests.Session()
@@ -155,12 +165,20 @@ def collect_news():
             print(f"Feed warning - {source}: {status['error']}")
         feed_status.append(status)
 
-    unique = {}
+    # Deduplicate exact links first, then near-identical headlines across feeds.
+    unique, seen_links = [], set()
     for item in collected:
-        key = item["link"] or re.sub(r"\W+", " ", item["title"].lower()).strip()
-        if key not in unique:
-            unique[key] = item
-    return list(unique.values()), feed_status
+        link = item["link"]
+        if link and link in seen_links:
+            continue
+        if link:
+            seen_links.add(link)
+        if any(token_similarity(item["title"], old["title"]) >= 0.55
+               or SequenceMatcher(None, title_key(item["title"]), title_key(old["title"])).ratio() >= 0.62
+               for old in unique):
+            continue
+        unique.append(item)
+    return unique, feed_status
 
 def date_sort_key(item):
     try:
@@ -169,8 +187,10 @@ def date_sort_key(item):
         return 0
 
 def select_top_stories(items, limit=TOP_CONTENT_PACKS):
-    # Transparent selection: newest RSS publication time first; source order breaks ties.
-    return sorted(items, key=date_sort_key, reverse=True)[:limit]
+    # Transparent selection: newest RSS publication time first.
+    # Low-value podcast/round-up headlines are excluded from video packs.
+    eligible = [x for x in items if not any(t in x["title"].lower() for t in LOW_VALUE_HEADLINE_TERMS)]
+    return sorted(eligible, key=date_sort_key, reverse=True)[:limit]
 
 def build_content_pack(item):
     title = item["title"]
@@ -185,7 +205,6 @@ def build_content_pack(item):
     else:
         hook = f"Football news update: {title}"
         close = "Follow for more football news and updates."
-
     return {
         "source": item["source"], "title": title, "source_url": item["link"],
         "published": item["published"], "category": category,
@@ -259,7 +278,7 @@ def write_reports(items, feed_status):
 
     with open(pack_md, "w", encoding="utf-8") as f:
         f.write(f"# Football Shorts Content Pack — Version {VERSION}\n\n")
-        f.write(f"Selected **{len(packs)}** newest stories from {len(items)} collected football stories.\n\n")
+        f.write(f"Selected **{len(packs)}** newest eligible stories from {len(items)} collected football stories.\n\n")
         f.write("> Selection is based on RSS publication time, not an AI quality ranking. Drafts require fact-checking.\n\n")
         for i, pack in enumerate(packs, 1):
             f.write(f"## {i}. {pack['title']}\n\n")
@@ -276,11 +295,11 @@ def write_reports(items, feed_status):
 
     with open(pack_json, "w", encoding="utf-8") as f:
         json.dump({"version": VERSION, "generated_at": now.isoformat(),
-                   "selected_count": len(packs), "selection_rule": "newest RSS publication time",
+                   "selected_count": len(packs), "selection_rule": "newest eligible RSS publication time",
                    "content_packs": packs}, f, ensure_ascii=False, indent=2)
 
     print(f"V{VERSION} football stories collected: {len(items)}")
-    print(f"Content packs selected: {len(packs)} (newest first)")
+    print(f"Content packs selected: {len(packs)} (newest eligible first)")
     print("Category counts: " + json.dumps(counts))
     print("Feed status: " + json.dumps(feed_status))
     print("Generated files:")
