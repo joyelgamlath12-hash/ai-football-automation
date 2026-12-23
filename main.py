@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Football Automation V4.9 - RSS collection and rule-based content preparation."""
+"""AI Football Automation V4.10 - RSS collection and rule-based content preparation."""
 from __future__ import annotations
 import json, re
 from collections import Counter
@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit, urlunsplit
 
-VERSION = "4.9"
+VERSION = "4.10"
 MAX_STORIES = 10
 MAX_PER_SOURCE = 6
 OUT = Path("output")
@@ -29,6 +29,12 @@ CLUBS = [
     "ac milan", "juventus", "napoli", "roma", "psg", "paris saint-germain",
     "celtic", "rangers", "inter miami", "inter milan",
 ]
+CLUB_ALIASES = {
+    "man utd": "manchester united", "manchester united": "manchester united",
+    "man city": "manchester city", "manchester city": "manchester city",
+    "villa": "aston villa", "aston villa": "aston villa",
+    "psg": "paris saint-germain", "paris saint-germain": "paris saint-germain",
+}
 FOOTBALL_TERMS = (
     "football", "soccer", "premier league", "champions league", "europa league",
     "conference league", "fa cup", "carabao cup", "la liga", "serie a",
@@ -41,19 +47,28 @@ OTHER_SPORTS = ("darts", "snooker", "formula 1", "rugby", "cricket", "tennis",
                 "golf", "boxing", "nba", "basketball", "ice hockey")
 PREVIEW = ("preview", "prediction", "predictions", "team news", "predicted line-up",
            "predicted lineup", "fixture preview", "who will win", "starting xi")
-RUMOUR = ("linked with", "interested in", "interest in", "target", "monitoring",
-          "considering", "could move", "may sign", "reportedly", "rumour", "rumor",
-          "talks over", "wants to sign", "eyeing", "gossip", "paper talk", "papers:",
-          "want amad return", "want to re-sign", "want to sign", "attracting interest")
-CONFIRMED = ("signs for", "signed for", "joins", "joined", "deal agreed",
-             "agreed deal", "agree deal", "agrees deal", "completes move", "completed move",
-             "officially", "announces signing", "announced signing", "loan deal agreed",
-             "to rejoin", "rejoin", "re-join", "re-sign", "returns to", "return to")
-TRANSFER = ("transfer", "signing", "signs for", "signed for", "joins", "joined",
-            "deal agreed", "bid", "loan move", "contract extension", "contract talks",
-            "transfer target", "interest in", "agrees deal", "agree deal", "linked with",
-            "monitoring", "rejoin", "re-join", "re-sign", "returns to", "return to",
-            "gossip", "paper talk", "papers:", "want amad return")
+RUMOUR = (
+    "linked with", "interested in", "interest in", "target", "monitoring",
+    "considering", "consider move", "consider a move", "could move", "may sign",
+    "reportedly", "rumour", "rumor", "talks over", "wants to sign", "want to sign",
+    "eyeing", "gossip", "paper talk", "papers:", "set to join", "set to rejoin",
+    "want amad return", "want to re-sign", "attracting interest", "weighing up",
+)
+CONFIRMED = (
+    "signs for", "signed for", "joins", "joined", "deal agreed", "agreed deal",
+    "agree deal", "agrees deal", "completes move", "completed move", "officially",
+    "announces signing", "announced signing", "loan deal agreed", "club confirms", "confirm", "confirms", "confirmed",
+    "club confirmed", "confirm signing", "confirmed signing", "has signed",
+    "have signed", "has joined", "have joined", "signs new deal",
+)
+TRANSFER = (
+    "transfer", "signing", "signs for", "signed for", "joins", "joined",
+    "deal agreed", "bid", "loan move", "contract extension", "contract talks",
+    "transfer target", "interest in", "agrees deal", "agree deal", "linked with",
+    "monitoring", "rejoin", "re-join", "re-sign", "returns to", "return to",
+    "gossip", "paper talk", "papers:", "want amad return", "consider move",
+    "consider a move", "set to join", "set to rejoin", "weighing up", "target",
+)
 RESULT = re.compile(
     r"\b(?:beat|beats|beaten|defeat|defeats|defeated|won|wins|win|lost|lose|"
     r"draw|drew|held to a draw|thrashed|crushed|stunned|knocked out|eliminated|"
@@ -88,25 +103,25 @@ def football(story):
 
 def clubs_in(text):
     t = norm(text)
-    return sorted({c for c in CLUBS if re.search(r"(?<!\w)" + re.escape(c) + r"(?!\w)", t)})
+    found = set()
+    for c in CLUBS:
+        if re.search(r"(?<!\w)" + re.escape(c) + r"(?!\w)", t):
+            found.add(CLUB_ALIASES.get(c, c))
+    return found
 
 def classify(story):
     title = clean(story.get("title", ""))
     t, d = norm(title), norm(story.get("description", ""))
     full = t + " " + d
-    # Broadcast schedules are not match previews or match results.
     if any(x in full for x in BROADCAST):
         return "fixture_broadcast"
-    # Gossip/paper-talk wording takes priority over generic transfer language.
-    transfer_context = any(x in full for x in TRANSFER) or (
-        any(x in full for x in ("gossip", "papers", "paper talk")) and
-        any(x in full for x in ("want", "interested", "target", "move", "sign", "return")))
-    if transfer_context:
-        if any(x in full for x in RUMOUR):
-            return "transfer_rumour"
-        # Rejoin/re-sign is confirmation only when the headline/report says it is happening.
+    has_transfer_context = any(x in full for x in TRANSFER)
+    if has_transfer_context:
+        # Confirm only when source text contains a clear official/completed action.
         if any(x in full for x in CONFIRMED):
             return "confirmed_transfer"
+        if any(x in full for x in RUMOUR):
+            return "transfer_rumour"
         return "transfer_news"
     if any(x in full for x in PREVIEW):
         return "preview_prediction"
@@ -130,7 +145,7 @@ def canonical(url):
 
 def fetch(source, url):
     try:
-        req = Request(url, headers={"User-Agent": "AI-Football-Automation/4.9"})
+        req = Request(url, headers={"User-Agent": "AI-Football-Automation/4.10"})
         with urlopen(req, timeout=20) as response:
             root = ET.fromstring(response.read())
     except Exception as e:
@@ -150,45 +165,44 @@ def sim(a, b):
     if not x or not y: return 0.0
     seq = SequenceMatcher(None, x, y).ratio()
     sx, sy = set(x.split()), set(y.split())
-    jac = len(sx & sy) / max(1, len(sx | sy))
-    return max(seq, jac)
+    return max(seq, len(sx & sy) / max(1, len(sx | sy)))
 
-def transfer_entities(text):
-    """Return person-like capitalized name tokens and club names for cautious transfer matching."""
-    raw = clean(text)
-    found_clubs = set(clubs_in(raw))
-    # Remove club names before extracting proper-name tokens.
-    remainder = raw
-    for club in sorted(CLUBS, key=len, reverse=True):
-        remainder = re.sub(re.escape(club), " ", remainder, flags=re.I)
-    words = re.findall(r"\b[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?\b", remainder)
-    stop = {"Papers", "Premier", "League", "Club", "Women", "Chelsea", "United", "City"}
-    people = {w.lower() for w in words if w.lower() not in stop}
-    return people, found_clubs
+def person_tokens(text):
+    """Extract likely name tokens from title and RSS summary, excluding common football words."""
+    words = re.findall(r"\b[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?\b", clean(text))
+    stop = {
+        "Papers", "Premier", "League", "Club", "Women", "United", "City", "England",
+        "Striker", "Manager", "Football", "Transfer", "Report", "Reports", "Wednesday",
+        "Tuesday", "Monday", "Thursday", "Friday", "Saturday", "Sunday", "January",
+        "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December", "Sky", "Sports", "BBC", "Sport",
+    }
+    return {w.lower() for w in words if w not in stop and len(w) > 2}
 
 def is_transfer_story(story):
     text = norm(story.get("title", "") + " " + story.get("description", ""))
-    return any(x in text for x in TRANSFER) or any(x in text for x in ("rejoin", "re-sign", "return to"))
+    return any(x in text for x in TRANSFER)
 
 def is_duplicate(a, b):
     ua, ub = canonical(a.get("link", "")), canonical(b.get("link", ""))
     if ua and ua == ub: return True
     ta, tb = a.get("title", ""), b.get("title", "")
     s = sim(ta, tb)
-    shared_clubs = set(clubs_in(ta)) & set(clubs_in(tb))
+    shared_clubs = clubs_in(ta) & clubs_in(tb)
     if s >= 0.86 or (s >= 0.68 and bool(shared_clubs)):
         return True
-    # Cross-publisher transfer duplicate: require a shared person and club plus
-    # equivalent return/rejoin/signing intent. This is deliberately conservative.
+    # Cross-feed transfer duplicate: compare title + summary, but require a shared
+    # likely player name and a shared club OR a very close transfer-action context.
     if is_transfer_story(a) and is_transfer_story(b):
-        pa, ca = transfer_entities(ta)
-        pb, cb = transfer_entities(tb)
-        shared_people = pa & pb
-        shared_transfer_club = ca & cb
-        intent_words = ("rejoin", "re-join", "re-sign", "return", "joins", "signs", "deal")
-        ia = any(x in norm(ta) for x in intent_words)
-        ib = any(x in norm(tb) for x in intent_words)
-        if shared_people and shared_transfer_club and ia and ib:
+        text_a = ta + " " + a.get("description", "")
+        text_b = tb + " " + b.get("description", "")
+        shared_people = person_tokens(text_a) & person_tokens(text_b)
+        shared_transfer_clubs = clubs_in(text_a) & clubs_in(text_b)
+        action_words = ("join", "joined", "sign", "signed", "rejoin", "return",
+                        "move", "deal", "loan", "transfer", "target", "consider")
+        actions_a = {x for x in action_words if x in norm(text_a)}
+        actions_b = {x for x in action_words if x in norm(text_b)}
+        if shared_people and (shared_transfer_clubs or (actions_a & actions_b)):
             return True
     return False
 
@@ -216,37 +230,36 @@ def content_pack(story):
     if category == "match_result":
         opening = "Match result: " + title
         tags = "#Football #MatchResult #FootballNews #FootballShorts"
-        impact = "The reported result is the key takeaway. Check the linked source for the full match report."
+        fallback = "The reported result is the key takeaway. Check the linked source for the full match report."
     elif category in ("confirmed_transfer", "transfer_rumour", "transfer_news"):
-        label = {"confirmed_transfer":"Confirmed transfer update",
-                 "transfer_rumour":"Transfer rumour update",
-                 "transfer_news":"Transfer news update"}[category]
-        opening = label + ": " + title
+        labels = {"confirmed_transfer":"Confirmed transfer update",
+                  "transfer_rumour":"Transfer rumour update",
+                  "transfer_news":"Transfer news update"}
+        opening = labels[category] + ": " + title
         tags = "#Football #TransferNews #FootballShorts"
-        impact = ("This remains a rumour and should not be presented as a completed deal."
-                  if category == "transfer_rumour" else
-                  "The report concerns a possible or reported squad change; check the source for the latest status.")
+        fallback = {
+            "confirmed_transfer":"The source presents this as an official or completed move. Check the report for the contract and registration details.",
+            "transfer_rumour":"This is reported transfer interest, not confirmation of a completed deal.",
+            "transfer_news":"This is a transfer-related report. The feed does not establish that a deal is complete.",
+        }[category]
     elif category == "preview_prediction":
         opening = "Match preview: " + title
         tags = "#Football #MatchPreview #FootballNews #FootballShorts"
-        impact = "This is a preview, not a confirmed result. Check team news before kick-off."
+        fallback = "This is a preview, not a confirmed result. Check team news before kick-off."
     elif category == "fixture_broadcast":
         opening = "Fixture broadcast update: " + title
         tags = "#Football #Fixtures #FootballNews #FootballShorts"
-        impact = "This update is about where fixtures will be shown, not a change to the match result."
+        fallback = "This update is about where fixtures will be shown, not a change to the match result."
     else:
         opening = title
         tags = "#Football #FootballNews #Soccer #FootballShorts"
-        impact = "The report gives an update on the people or club named in the headline. See the source for the full context."
+        fallback = "For the full context, use the source link and check the details in the original report."
     sentences = re.split(r"(?<=[.!?])\s+", desc) if desc else []
-    detail1 = sentences[0].strip() if sentences else ""
-    detail2 = " ".join(sentences[1:]).strip()
-    # Use source-backed description first. If it has only one sentence, provide a
-    # clearly framed context line based on the category, never fabricate match facts.
-    if not detail1:
-        detail1 = "The RSS feed provides the headline but no additional summary details."
-    if not detail2:
-        detail2 = impact
+    details = [x.strip() for x in sentences if x.strip()]
+    detail1 = details[0] if details else "The RSS feed provides the headline but no additional summary details."
+    # Prefer a second source-provided sentence. Otherwise use a concise, category-aware
+    # context line, explicitly marked as context in verification_note.
+    detail2 = " ".join(details[1:]).strip() if len(details) > 1 else fallback
     return {
         "category": category, "title": title, "source": story.get("source", ""),
         "source_url": story.get("link", ""), "description": desc,
@@ -258,7 +271,7 @@ def content_pack(story):
         ],
         "caption": title + "\n\nFollow for more football updates.",
         "hashtags": tags,
-        "verification_note": "Rule-based script from RSS title/description only. The final segment is contextual guidance, not an additional reported fact. Verify source details before publishing."
+        "verification_note": "Rule-based script from RSS title/description only. If the final segment is a fallback, it is contextual guidance, not a reported fact. Verify the original source before publishing."
     }
 
 def write_outputs(stories, packs, raw_count, unique_count):
@@ -304,24 +317,31 @@ def self_test():
         ({"title":"Arsenal U21 and Crystal Palace U21 knocked out","description":"Both teams are eliminated."},"match_result"),
         ({"title":"Chelsea agree deal to sign a new striker","description":"Chelsea have agreed a deal."},"confirmed_transfer"),
         ({"title":"Sunderland want Amad return - Wednesday's gossip","description":"Sunderland want Amad to return."},"transfer_rumour"),
-        ({"title":"Sam Kerr to rejoin Chelsea on a three-and-a-half-year deal","description":"Chelsea confirm Sam Kerr is returning."},"confirmed_transfer"),
-        ({"title":"Club legend Kerr to rejoin Chelsea Women","description":"Sam Kerr is set to return to Chelsea."},"confirmed_transfer"),
+        ({"title":"Man Utd consider move for England striker Ivan Toney","description":"Manchester United are considering a move for Ivan Toney."},"transfer_rumour"),
+        ({"title":"Papers: Ivan Toney a target for Man Utd","description":"Manchester United are considering Ivan Toney."},"transfer_rumour"),
+        ({"title":"Sam Kerr to rejoin Chelsea","description":"Chelsea confirm Sam Kerr is returning."},"confirmed_transfer"),
+        ({"title":"Club legend Kerr set to rejoin Chelsea Women","description":"Sam Kerr is reportedly set to return to Chelsea."},"transfer_rumour"),
         ({"title":"Arsenal's clashes with Man Utd and Liverpool among games live on Sky in February","description":"Games will be shown live on Sky."},"fixture_broadcast"),
     ]
     for story, expected in tests:
         actual = classify(story)
         assert actual == expected, (story["title"], actual, expected)
     assert not football({"title":"Van Veen breezes through after Anderson, Van Barneveld roll back the years","description":"Darts championship"})
-    k1 = {"title":"Kerr to rejoin Chelsea - just six months after leaving","link":"https://a.test/1","description":"Sam Kerr returns"}
-    k2 = {"title":"Club legend Kerr to rejoin Chelsea Women","link":"https://b.test/2","description":"Sam Kerr is returning"}
-    assert is_duplicate(k1, k2), "Sam Kerr cross-publisher duplicate not detected"
-    assert not is_duplicate({"title":"Arsenal announce new manager","link":"https://a.test/3"},
-                            {"title":"Arsenal women win league match","link":"https://b.test/4"})
+    t1 = {"title":"Man Utd consider move for England striker Ivan Toney","description":"Manchester United are considering a move for Ivan Toney.","link":"https://a.test/1"}
+    t2 = {"title":"Papers: Ivan Toney a target for Man Utd","description":"Manchester United are considering Ivan Toney.","link":"https://b.test/2"}
+    assert is_duplicate(t1, t2), "Ivan Toney cross-feed duplicate not detected"
+    k1 = {"title":"Kerr to rejoin Chelsea - just six months after leaving","description":"Sam Kerr returns to Chelsea.","link":"https://a.test/3"}
+    k2 = {"title":"Club legend Kerr to rejoin Chelsea Women","description":"Sam Kerr is returning to Chelsea.","link":"https://b.test/4"}
+    assert is_duplicate(k1, k2), "Sam Kerr cross-feed duplicate not detected"
+    assert not is_duplicate({"title":"Arsenal announce new manager","link":"https://a.test/5"},
+                            {"title":"Arsenal women win league match","link":"https://b.test/6"})
     p = content_pack({"title":"Chelsea beat Arsenal 2-1","description":"Chelsea beat Arsenal in the cup.",
                       "source":"BBC Sport","link":"https://example.com"})
     assert len(p["segments"]) == 3 and p["category"] == "match_result"
-    assert "feed does not provide further" not in p["segments"][2]["voiceover"].lower()
-    print(f"[OK] {len(tests) + 4} self-tests passed")
+    confirmed_pack = content_pack({"title":"Sam Kerr returns to Chelsea","description":"Chelsea confirm Sam Kerr has signed a new deal."})
+    assert confirmed_pack["category"] == "confirmed_transfer"
+    assert "official or completed move" in confirmed_pack["segments"][2]["voiceover"]
+    print(f"[OK] {len(tests) + 5} self-tests passed")
 
 def main():
     self_test()
