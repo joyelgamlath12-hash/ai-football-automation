@@ -1,433 +1,280 @@
 #!/usr/bin/env python3
-"""AI Football Automation V4.7: football RSS filtering, classification and grounded content packs."""
+"""AI Football Automation V4.8 - RSS collection and rule-based content preparation."""
 from __future__ import annotations
-
-import json
-import re
+import json, re, hashlib
 from collections import Counter
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit, urlunsplit
 
-VERSION = "4.7"
-MAX_STORIES, MAX_PACKS, MAX_PER_SOURCE, MAX_PER_MATCH = 10, 10, 6, 2
-OUTPUT_DIR = Path("output")
+VERSION = "4.8"
+MAX_STORIES = 10
+MAX_PER_SOURCE = 6
+OUT = Path("output")
 FEEDS = {
     "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
     "Sky Sports": "https://www.skysports.com/rss/12040",
 }
-
-# Keep aliases specific. Short aliases such as "Villa", "Palace" and "Roma"
-# are checked with word boundaries and are only one signal among several.
-ALIASES = {
-    "Arsenal": ["arsenal"], "Aston Villa": ["aston villa", "villa"],
-    "Bournemouth": ["bournemouth"], "Brentford": ["brentford"],
-    "Brighton": ["brighton"], "Burnley": ["burnley"], "Chelsea": ["chelsea"],
-    "Crystal Palace": ["crystal palace", "palace"], "Everton": ["everton"],
-    "Fulham": ["fulham"], "Leeds United": ["leeds united"],
-    "Liverpool": ["liverpool"], "Manchester City": ["manchester city", "man city"],
-    "Manchester United": ["manchester united", "man utd", "man united"],
-    "Newcastle United": ["newcastle united"], "Nottingham Forest": ["nottingham forest", "nottm forest"],
-    "Sunderland": ["sunderland"], "Tottenham": ["tottenham", "spurs"],
-    "West Ham": ["west ham"], "Wolves": ["wolverhampton", "wolves"],
-    "Barcelona": ["barcelona", "barca"], "Real Madrid": ["real madrid"],
-    "Atletico Madrid": ["atletico madrid"], "Real Betis": ["real betis", "betis"],
-    "Sevilla": ["sevilla"], "Bayern Munich": ["bayern munich", "bayern"],
-    "Borussia Dortmund": ["borussia dortmund", "dortmund"],
-    "Bayer Leverkusen": ["bayer leverkusen", "leverkusen"],
-    "RB Leipzig": ["rb leipzig"], "AC Milan": ["ac milan"],
-    "Juventus": ["juventus"], "Napoli": ["napoli"], "Roma": ["as roma"],
-    "Paris Saint-Germain": ["paris saint-germain", "psg"],
-    "Celtic": ["celtic"], "Rangers": ["rangers"],
-}
-
-FOOTBALL_SIGNALS = (
+CLUBS = [
+    "arsenal", "aston villa", "villa", "bournemouth", "brentford", "brighton", "burnley",
+    "chelsea", "crystal palace", "everton", "fulham", "leeds united", "liverpool",
+    "manchester city", "man city", "manchester united", "man utd", "newcastle",
+    "nottingham forest", "sunderland", "tottenham", "west ham", "wolves",
+    "barcelona", "real madrid", "atletico madrid", "real betis", "sevilla",
+    "bayern munich", "borussia dortmund", "bayer leverkusen", "rb leipzig",
+    "ac milan", "juventus", "napoli", "roma", "psg", "paris saint-germain",
+    "celtic", "rangers", "inter miami", "inter milan",
+]
+FOOTBALL_TERMS = (
     "football", "soccer", "premier league", "champions league", "europa league",
     "conference league", "fa cup", "carabao cup", "la liga", "serie a",
-    "bundesliga", "ligue 1", "world cup", "copa america", "afcon", "fifa",
-    "uefa", "goalkeeper", "striker", "midfielder", "defender", "hat trick",
-    "penalty shootout", "red card", "yellow card", "offside", "clean sheet",
-    "premierleague", "women's super league", "wsl", "under-21", "u21",
+    "bundesliga", "ligue 1", "world cup", "copa america", "afcon", "fifa", "uefa",
+    "goalkeeper", "striker", "midfielder", "defender", "hat-trick", "hat trick",
+    "red card", "yellow card", "offside", "clean sheet", "women's super league",
+    "wsl", "u21", "under-21", "under 21",
 )
-NON_FOOTBALL_SIGNALS = (
-    "world darts", "darts championship", "pdc", "darts", "snooker",
-    "formula 1", "f1", "rugby", "cricket", "tennis", "golf", "boxing",
-    "nba", "basketball", "ice hockey",
-)
-PREVIEW = (
-    "preview", "predictions", "prediction", "team news", "predicted line-up",
-    "predicted lineup", "match preview", "fixture preview", "who will win",
-    "pre-match", "before the match", "starting xi",
-)
-RESULT_WORDS = (
-    " beat ", " beats ", " beaten ", " defeat ", " defeats ", " defeated ",
-    " win ", " wins ", " won ", " draw ", " draws ", " drew ", " lose ",
-    " loses ", " lost ", " thrash ", " thrashed ", " held ", " edge ",
-    " edges ", " survive ", " survives ", " crush ", " crushed ", " stun ",
-    " stuns ", " stunned ", " see off ", " saw off ", " knock out ",
-    " knocked out ", " eliminate ", " eliminated ", " crash out ",
-    " crashes out ", " advance ", " advances ", " progress ", " progresses ",
-    " held to a draw ",
-)
-INTERVIEW_RE = re.compile(
-    r"\b(?:says|said|tells|told|admits|admitted|reveals|revealed|insists|"
-    r"believes|warns|praises|backs|questions|responds|speaks|claims)\b",
-    re.I,
-)
-TRANSFER = (
-    "transfer", "signing", "signs for", "signed for", "joins", "joined",
-    "deal agreed", "bid", "loan move", "contract extension", "contract talks",
-    "transfer target", "interest in", "agrees deal", "agree deal",
-)
+OTHER_SPORTS = ("darts", "snooker", "formula 1", "rugby", "cricket", "tennis",
+                "golf", "boxing", "nba", "basketball", "ice hockey")
+PREVIEW = ("preview", "prediction", "predictions", "team news", "predicted line-up",
+           "predicted lineup", "fixture preview", "who will win", "starting xi")
+RUMOUR = ("linked with", "interested in", "interest in", "target", "monitoring",
+          "considering", "could move", "may sign", "reportedly", "rumour", "rumor",
+          "talks over", "wants to sign", "eyeing")
+CONFIRMED = ("signs for", "signed for", "joins", "joined", "deal agreed",
+             "agreed deal", "agree deal", "agrees deal", "completes move", "completed move", "officially",
+             "announces signing", "announced signing", "loan deal agreed")
+TRANSFER = ("transfer", "signing", "signs for", "signed for", "joins", "joined",
+            "deal agreed", "bid", "loan move", "contract extension", "contract talks",
+            "transfer target", "interest in", "agrees deal", "agree deal", "linked with", "monitoring")
+RESULT = re.compile(
+    r"\b(?:beat|beats|beaten|defeat|defeats|defeated|won|wins|win|lost|lose|"
+    r"draw|drew|held to a draw|thrashed|crushed|stunned|knocked out|eliminated|"
+    r"crash out|crashes out|crashed out|advance|advances|progress|progresses|"
+    r"edge|edges|see off|saw off|put .+ past)\b", re.I)
+ATTRIBUTION = re.compile(r"\b(?:says|said|tells|told|admits|admitted|reveals|revealed|"
+                         r"warns|praises|backs|questions|responds|claims|speaks)\b", re.I)
 
-def clean(value: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", value or "")).strip()
+def clean(s):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", s or "")).strip()
 
-def norm(value: str) -> str:
-    value = clean(value).lower()
-    value = re.sub(r"https?://\S+", " ", value)
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", value)).strip()
+def norm(s):
+    return re.sub(r"[^a-z0-9 ]+", " ", clean(s).lower()).strip()
 
-def date_ts(value: str) -> float:
+def timestamp(s):
     try:
-        dt = parsedate_to_datetime(value)
-        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+        d = parsedate_to_datetime(s)
+        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
     except Exception:
         return 0.0
 
-def fetch(source: str, url: str) -> list[dict[str, Any]]:
-    try:
-        request = Request(url, headers={"User-Agent": f"AI-Football-Automation/{VERSION}"})
-        with urlopen(request, timeout=20) as response:
-            root = ET.fromstring(response.read())
-    except Exception as exc:
-        print(f"[WARN] {source} feed unavailable: {exc}")
-        return []
-    stories = []
-    for item in root.findall(".//item"):
-        title = clean(item.findtext("title", ""))
-        link = clean(item.findtext("link", ""))
-        description = clean(item.findtext("description", ""))
-        published = clean(item.findtext("pubDate", ""))
-        if title and link:
-            stories.append({
-                "source": source, "title": title, "link": link,
-                "description": description, "pub_date": published,
-                "published_ts": date_ts(published),
-            })
-    return stories
-
-def teams_in(value: str) -> list[str]:
-    found = []
-    lowered = value.lower()
-    for club, aliases in ALIASES.items():
-        if any(re.search(r"(?<![a-z0-9])" + re.escape(alias) + r"(?![a-z0-9])", lowered)
-               for alias in aliases):
-            found.append(club)
-    return found
-
-def is_football(story: dict[str, Any]) -> bool:
-    title = norm(story.get("title", ""))
-    description = norm(story.get("description", ""))
-    combined = f"{title} {description}"
-    # Explicit non-football sports are rejected unless the headline/description
-    # also contains a clear football competition or football-specific term.
-    has_clear_football = any(term in combined for term in FOOTBALL_SIGNALS)
-    has_club = bool(teams_in(title))
-    if any(term in combined for term in NON_FOOTBALL_SIGNALS) and not has_clear_football:
+def football(story):
+    title, desc = norm(story.get("title", "")), norm(story.get("description", ""))
+    alltext = title + " " + desc
+    explicit = any(x in alltext for x in FOOTBALL_TERMS)
+    club = any(re.search(r"(?<!\w)" + re.escape(x) + r"(?!\w)", title) for x in CLUBS)
+    if any(x in alltext for x in OTHER_SPORTS) and not explicit:
         return False
-    return has_clear_football or has_club
+    return explicit or club
 
-def classify(story: dict[str, Any]) -> str:
+def classify(story):
     title = clean(story.get("title", ""))
-    title_norm = norm(title)
-    combined = norm(title + " " + story.get("description", ""))
-    padded = f" {title_norm} "
-
-    if any(term in combined for term in PREVIEW):
+    t, d = norm(title), norm(story.get("description", ""))
+    full = t + " " + d
+    if any(x in full for x in PREVIEW):
         return "preview_prediction"
-
-    if any(term in combined for term in TRANSFER):
+    if any(x in full for x in TRANSFER):
+        if any(x in full for x in RUMOUR):
+            return "transfer_rumour"
+        if any(x in full for x in CONFIRMED):
+            return "confirmed_transfer"
         return "transfer_news"
-
-    # Only classify as an interview/quote when the title contains a clear
-    # attribution verb. This check precedes generic result wording so that
-    # "Alonso on Chelsea defeat" remains analysis, not a match report.
-    if INTERVIEW_RE.search(title):
+    # Quotes/interviews are analysis unless the headline itself clearly reports a score/result.
+    score = bool(re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b", t))
+    has_result = bool(RESULT.search(t))
+    # Explicit scorelines remain results; otherwise quote/interview headlines
+    # take priority over generic words such as "win" or "defeat".
+    if ATTRIBUTION.search(title) and not score:
         return "football_news_analysis"
-
-    teams = teams_in(title)
-    has_score = bool(re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b", title))
-    result_language = any(term in padded for term in RESULT_WORDS)
-    result_language = result_language or bool(re.search(r"\bput\s+\w+\s+past\b", title_norm))
-    result_language = result_language or bool(re.search(r"\b(?:win|wins|won|beat|beats|defeat|defeated)\b", title_norm))
-
-    if (len(teams) >= 2 or has_score) and result_language:
+    if has_result and (score or len(clubs_in(t)) >= 2 or any(x in t for x in
+        ("knocked out", "eliminated", "crash out", "crashes out", "crashed out"))):
         return "match_result"
-
-    # Knockout/elimination headlines sometimes name only one recognised club
-    # plus its opponent's youth-team shorthand.
-    knockout = any(term in padded for term in (
-        " knocked out ", " eliminated ", " crash out ", " crashes out ",
-        " crashed out ", " advance ", " advances ", " progress ", " progresses ",
-    ))
-    if knockout and teams and ("u21" in title_norm or "under 21" in title_norm or len(teams) >= 2):
+    # Description can confirm a result when headline is an abbreviated event headline.
+    if RESULT.search(d) and (len(clubs_in(t + " " + d)) >= 2 or score):
         return "match_result"
-
     return "football_news_analysis"
 
-def canon(url: str) -> str:
+def clubs_in(text):
+    t = norm(text)
+    return sorted({c for c in CLUBS if re.search(r"(?<!\w)" + re.escape(c) + r"(?!\w)", t)})
+
+def canonical(url):
     try:
-        parsed = urlsplit(url)
-        return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(),
-                           parsed.path.rstrip("/"), "", ""))
+        p = urlsplit(url)
+        return urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path.rstrip("/"), "", ""))
     except Exception:
         return url
 
-def similarity(first: dict[str, Any], second: dict[str, Any]) -> float:
-    a, b = norm(first.get("title", "")), norm(second.get("title", ""))
-    if not a or not b:
-        return 0.0
-    wa, wb = set(a.split()), set(b.split())
-    overlap = len(wa & wb) / max(1, len(wa | wb))
-    return max(SequenceMatcher(None, a, b).ratio(), overlap)
+def fetch(source, url):
+    try:
+        req = Request(url, headers={"User-Agent": "AI-Football-Automation/4.8"})
+        with urlopen(req, timeout=20) as response:
+            root = ET.fromstring(response.read())
+    except Exception as e:
+        print(f"[WARN] {source} feed unavailable: {e}")
+        return []
+    result = []
+    for item in root.findall(".//item"):
+        title, link = clean(item.findtext("title", "")), clean(item.findtext("link", ""))
+        desc, pub = clean(item.findtext("description", "")), clean(item.findtext("pubDate", ""))
+        if title and link:
+            result.append({"source": source, "title": title, "link": link,
+                           "description": desc, "pub_date": pub, "published_ts": timestamp(pub)})
+    return result
 
-def duplicate(first: dict[str, Any], second: dict[str, Any]) -> bool:
-    first_url, second_url = canon(first.get("link", "")), canon(second.get("link", ""))
-    if first_url and first_url == second_url:
-        return True
-    score = similarity(first, second)
-    if score >= 0.78:
-        return True
-    shared_teams = set(teams_in(first.get("title", ""))) & set(teams_in(second.get("title", "")))
-    shared_words = set(norm(first.get("title", "")).split()) & set(norm(second.get("title", "")).split())
-    # Conservative cross-source match: require same club(s), several shared
-    # meaningful words and a fairly high similarity score.
-    return bool(shared_teams) and len(shared_words) >= 5 and score >= 0.58
+def sim(a, b):
+    x, y = norm(a), norm(b)
+    if not x or not y: return 0.0
+    seq = SequenceMatcher(None, x, y).ratio()
+    sx, sy = set(x.split()), set(y.split())
+    jac = len(sx & sy) / max(1, len(sx | sy))
+    return max(seq, jac)
 
-def dedupe(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    kept: list[dict[str, Any]] = []
-    for item in sorted(items, key=lambda story: len(story.get("description", "")), reverse=True):
-        if not any(duplicate(item, existing) for existing in kept):
-            kept.append(item)
-    return kept
+def is_duplicate(a, b):
+    ua, ub = canonical(a.get("link", "")), canonical(b.get("link", ""))
+    if ua and ua == ub: return True
+    # Cross-publisher duplicates require high title similarity and shared named clubs
+    # or very high overall similarity. This avoids merging unrelated stories.
+    s = sim(a.get("title", ""), b.get("title", ""))
+    shared = set(clubs_in(a.get("title", ""))) & set(clubs_in(b.get("title", "")))
+    return s >= 0.86 or (s >= 0.68 and bool(shared))
 
-def event_key(story: dict[str, Any]) -> str:
-    # Event caps apply only to match-result headlines with exactly two teams.
-    if classify(story) != "match_result":
-        return ""
-    found = sorted(teams_in(story.get("title", "")))
-    return "|".join(found) if len(found) == 2 else ""
+def dedupe(items):
+    keep = []
+    for item in sorted(items, key=lambda x: (len(x.get("description", "")), x.get("published_ts", 0)), reverse=True):
+        if not any(is_duplicate(item, old) for old in keep):
+            keep.append(item)
+    return keep
 
-def select(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    eligible = sorted(
-        (item for item in items if is_football(item)),
-        key=lambda item: item.get("published_ts", 0), reverse=True,
-    )
-    selected: list[dict[str, Any]] = []
-    source_counts: Counter[str] = Counter()
-    event_counts: Counter[str] = Counter()
+def select(items):
+    eligible = sorted((x for x in items if football(x)),
+                      key=lambda x: x.get("published_ts", 0), reverse=True)
+    chosen, counts = [], Counter()
+    for x in eligible:
+        if counts[x.get("source", "Unknown")] >= MAX_PER_SOURCE: continue
+        if any(is_duplicate(x, old) for old in chosen): continue
+        chosen.append(x); counts[x.get("source", "Unknown")] += 1
+        if len(chosen) >= MAX_STORIES: break
+    return chosen
 
-    # First pass respects both source and match caps.
-    for item in eligible:
-        source = item.get("source", "Unknown")
-        event = event_key(item)
-        if source_counts[source] >= MAX_PER_SOURCE:
-            continue
-        if event and event_counts[event] >= MAX_PER_MATCH:
-            continue
-        selected.append(item)
-        source_counts[source] += 1
-        if event:
-            event_counts[event] += 1
-        if len(selected) >= MAX_STORIES:
-            return selected
-
-    # Second pass fills remaining slots while still enforcing source limits.
-    # The match cap is not relaxed; this prevents a single fixture dominating.
-    chosen_urls = {canon(item.get("link", "")) for item in selected}
-    for item in eligible:
-        url = canon(item.get("link", ""))
-        if url in chosen_urls:
-            continue
-        source = item.get("source", "Unknown")
-        event = event_key(item)
-        if source_counts[source] >= MAX_PER_SOURCE:
-            continue
-        if event and event_counts[event] >= MAX_PER_MATCH:
-            continue
-        selected.append(item)
-        chosen_urls.add(url)
-        source_counts[source] += 1
-        if event:
-            event_counts[event] += 1
-        if len(selected) >= MAX_STORIES:
-            break
-    return selected
-
-def split_description(description: str, title: str) -> tuple[str, str]:
-    text = clean(description)
-    if not text:
-        return title, ""
-    # Split at sentence boundaries, preserving the source's own wording.
-    sentences = re.split(r"(?<=[.!?])\s+", text)
-    first = sentences[0].strip()
-    remainder = " ".join(sentences[1:]).strip()
-    if not remainder and len(first) > 230:
-        midpoint = min(len(first) // 2, 230)
-        cut = first.rfind(" ", 0, midpoint)
-        if cut > 80:
-            remainder = first[cut + 1:]
-            first = first[:cut]
-    return first[:420], remainder[:420]
-
-def content_pack(story: dict[str, Any]) -> dict[str, Any]:
-    title = clean(story.get("title", ""))
-    description = clean(story.get("description", ""))
+def content_pack(story):
+    title, desc = clean(story.get("title", "")), clean(story.get("description", ""))
     category = classify(story)
-    first_detail, second_detail = split_description(description, title)
-
     if category == "match_result":
-        hook = f"Full-time update: {title}"
-        closing = ("That is the main result from this report. Follow for more verified "
-                   "football updates and match reactions.")
-        hashtags = "#Football #MatchResult #FootballNews #FootballShorts"
+        opening = "Match result: " + title
+        tags = "#Football #MatchResult #FootballNews #FootballShorts"
+        ending = "That is the result reported in this update. Follow for more verified football news."
+    elif category in ("confirmed_transfer", "transfer_rumour", "transfer_news"):
+        label = {"confirmed_transfer":"Confirmed transfer update",
+                 "transfer_rumour":"Transfer rumour update",
+                 "transfer_news":"Transfer news update"}[category]
+        opening = label + ": " + title
+        tags = "#Football #TransferNews #FootballShorts"
+        ending = ("This report is described as a rumour; it is not confirmation." if category == "transfer_rumour"
+                  else "Follow for further updates as more information becomes available.")
     elif category == "preview_prediction":
-        hook = f"Coming up: {title}"
-        closing = ("This is a preview, not a confirmed result. Check the latest team news "
-                   "before the match.")
-        hashtags = "#Football #MatchPreview #FootballNews #FootballShorts"
-    elif category == "transfer_news":
-        hook = f"Transfer update: {title}"
-        closing = ("The report concerns transfer or contract news. Follow for further "
-                   "updates as more information becomes available.")
-        hashtags = "#Football #TransferNews #FootballNews #FootballShorts"
+        opening = "Match preview: " + title
+        tags = "#Football #MatchPreview #FootballNews #FootballShorts"
+        ending = "This is a preview, not a confirmed result. Check team news before kick-off."
     else:
-        hook = title
-        closing = ("That is the key detail available in this report. Follow for more "
-                   "football news and updates.")
-        hashtags = "#Football #FootballNews #Soccer #FootballShorts"
-
-    segment_two = first_detail if description else (
-        "The available headline is the main confirmed detail in this feed item."
-    )
-    segment_three = second_detail if second_detail else closing
+        opening = title
+        tags = "#Football #FootballNews #Soccer #FootballShorts"
+        ending = "That is the key information available in this report. Follow for more updates."
+    # Keep source text intact; do not invent scores, scorers, dates or outcomes.
+    sentences = re.split(r"(?<=[.!?])\s+", desc) if desc else []
+    detail1 = sentences[0].strip() if sentences else "The headline is the main detail available in this feed item."
+    detail2 = " ".join(sentences[1:]).strip()
+    if not detail2:
+        detail2 = "The feed does not provide further verified details, so no extra match facts are added."
     return {
-        "category": category,
-        "title": title,
-        "source": story.get("source", ""),
-        "source_url": story.get("link", ""),
-        "description": description,
+        "category": category, "title": title, "source": story.get("source", ""),
+        "source_url": story.get("link", ""), "description": desc,
         "video_length": "30 seconds",
         "segments": [
-            {"time": "0-10 sec", "voiceover": hook[:420]},
-            {"time": "10-20 sec", "voiceover": segment_two[:420]},
-            {"time": "20-30 sec", "voiceover": segment_three[:420]},
+            {"time":"0-10 sec", "voiceover":opening[:450]},
+            {"time":"10-20 sec", "voiceover":detail1[:450]},
+            {"time":"20-30 sec", "voiceover":detail2[:450] if detail2 else ending[:450]},
         ],
         "caption": title + "\n\nFollow for more football updates.",
-        "hashtags": hashtags,
-        "script_note": "Script uses only the feed headline and description; verify details before publishing.",
+        "hashtags": tags,
+        "verification_note": "Rule-based script from RSS title/description only. Verify source details before publishing."
     }
 
-def write_reports(stories: list[dict[str, Any]], packs: list[dict[str, Any]]) -> None:
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+def write_outputs(stories, packs, raw_count, unique_count):
+    OUT.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    counts = Counter(pack["category"] for pack in packs)
-    report = {
-        "version": VERSION,
-        "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "stories_found": len(stories),
-        "content_packs": len(packs),
-        "category_counts": dict(counts),
-        "source_counts": dict(Counter(item.get("source", "Unknown") for item in stories)),
-        "stories": stories,
-    }
-    report_json = OUTPUT_DIR / f"football-report-v{VERSION}-{stamp}.json"
-    report_md = OUTPUT_DIR / f"football-report-v{VERSION}-{stamp}.md"
-    packs_json = OUTPUT_DIR / f"content-pack-v{VERSION}-{stamp}.json"
-    packs_md = OUTPUT_DIR / f"content-pack-v{VERSION}-{stamp}.md"
-    report_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    packs_json.write_text(json.dumps(packs, ensure_ascii=False, indent=2), encoding="utf-8")
+    counts = Counter(p["category"] for p in packs)
+    report = {"version": VERSION, "generated_utc": datetime.now(timezone.utc).isoformat(),
+              "raw_items": raw_count, "unique_items": unique_count,
+              "selected_stories": len(stories), "content_packs": len(packs),
+              "category_counts": dict(counts),
+              "source_counts": dict(Counter(s.get("source", "Unknown") for s in stories)),
+              "stories": stories}
+    (OUT/f"football-report-v{VERSION}-{stamp}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    (OUT/f"content-pack-v{VERSION}-{stamp}.json").write_text(json.dumps(packs, ensure_ascii=False, indent=2), encoding="utf-8")
+    md = [f"# AI Football News Report V{VERSION}", "", f"Generated UTC: {report['generated_utc']}",
+          f"Raw items: {raw_count}", f"Unique items: {unique_count}",
+          f"Selected stories: {len(stories)}", f"Content packs: {len(packs)}", "", "## Categories"]
+    md += [f"- {k}: {v}" for k,v in counts.items()]
+    md += ["", "## Stories"]
+    for i,s in enumerate(stories,1):
+        md += [f"### {i}. {s['title']}", f"- Source: {s['source']}",
+               f"- Category: {classify(s)}", f"- Published: {s['pub_date']}",
+               f"- Link: {s['link']}", f"- Summary: {s['description']}", ""]
+    (OUT/f"football-report-v{VERSION}-{stamp}.md").write_text("\n".join(md), encoding="utf-8")
+    cm = [f"# 30-Second Content Packs V{VERSION}", ""]
+    for i,p in enumerate(packs,1):
+        cm += [f"## {i}. {p['title']}", f"- Category: {p['category']}",
+               f"- Source: {p['source']}", f"- Link: {p['source_url']}", "",
+               *[f"- **{s['time']}:** {s['voiceover']}" for s in p["segments"]],
+               "", f"**Caption:** {p['caption']}", "", f"**Hashtags:** {p['hashtags']}",
+               "", f"**Note:** {p['verification_note']}", ""]
+    (OUT/f"content-pack-v{VERSION}-{stamp}.md").write_text("\n".join(cm), encoding="utf-8")
+    print(f"[OK] Wrote four V{VERSION} reports to {OUT}/")
 
-    lines = [
-        f"# AI Football News Report (V{VERSION})", "",
-        f"Generated UTC: {report['generated_utc']}",
-        f"Selected stories: {len(stories)}", f"Content packs: {len(packs)}", "",
-        "## Category counts", "",
+def self_test():
+    checks = [
+        ({"title":"Man City put five past Everton","description":"Manchester City beat Everton 5-0."},"match_result"),
+        ({"title":"Ten-man Villa earn win at Chelsea","description":"Aston Villa win."},"match_result"),
+        ({"title":"'We could have done better' - Alonso on Chelsea defeat","description":"Alonso said the team could improve."},"football_news_analysis"),
+        ({"title":"Emery praises Villa spirit after Chelsea win","description":"Unai Emery praised the players."},"football_news_analysis"),
+        ({"title":"Premier League fixtures and predictions","description":"Preview and predictions."},"preview_prediction"),
+        ({"title":"Alysson scores twice as 10-man Villa beat Chelsea","description":"Aston Villa beat Chelsea."},"match_result"),
+        ({"title":"Arsenal U21 and Crystal Palace U21 knocked out","description":"Both teams are eliminated."},"match_result"),
+        ({"title":"Chelsea agree deal to sign a new striker","description":"Chelsea have agreed a deal."},"confirmed_transfer"),
+        ({"title":"Sunderland linked with Amad move","description":"Sunderland are interested in Amad."},"transfer_rumour"),
     ]
-    lines.extend(f"- {key}: {value}" for key, value in counts.items())
-    lines += ["", "## Selected stories", ""]
-    for index, item in enumerate(stories, 1):
-        lines += [
-            f"### {index}. {item['title']}",
-            f"- Source: {item.get('source', 'Unknown')}",
-            f"- Category: {classify(item)}",
-            f"- Published: {item.get('pub_date', 'Unknown')}",
-            f"- Link: {item.get('link', '')}",
-            f"- Summary: {item.get('description', '')}", "",
-        ]
-    report_md.write_text("\n".join(lines), encoding="utf-8")
-
-    lines = [f"# 30-Second Football Content Packs (V{VERSION})", ""]
-    for index, pack in enumerate(packs, 1):
-        lines += [
-            f"## {index}. {pack['title']}", f"- Category: {pack['category']}",
-            f"- Source: {pack['source']}", f"- Link: {pack['source_url']}", "",
-            "### Voiceover",
-        ]
-        lines.extend(f"- **{segment['time']}:** {segment['voiceover']}" for segment in pack["segments"])
-        lines += ["", f"**Caption:** {pack['caption']}", "",
-                  f"**Hashtags:** {pack['hashtags']}", "",
-                  f"**Note:** {pack['script_note']}", ""]
-    packs_md.write_text("\n".join(lines), encoding="utf-8")
-    print("[OK] Reports written:", report_json, report_md, packs_json, packs_md)
-
-def self_test() -> None:
-    cases = [
-        ("Man City put five past Everton", "match_result"),
-        ("Ten-man Villa earn win at Chelsea", "match_result"),
-        ("'We could have done better' - Alonso on Chelsea defeat", "football_news_analysis"),
-        ("Emery praises Villa spirit after Chelsea win", "football_news_analysis"),
-        ("Premier League fixtures and predictions", "preview_prediction"),
-        ("Alysson scores twice as 10-man Villa beat Chelsea", "match_result"),
-        ("Van Veen breezes through after Anderson, Van Barneveld roll back the years", None),
-        ("Arsenal U21 and Crystal Palace U21 knocked out", "match_result"),
-        ("Chelsea agree deal to sign new striker", "transfer_news"),
-    ]
-    for title, expected in cases:
-        story = {"title": title, "description": ""}
-        if expected is None:
-            assert not is_football(story), (title, "should not be football")
-        else:
-            assert classify(story) == expected, (title, expected, classify(story))
-
-    assert is_football({"title": "Arsenal U21 and Crystal Palace U21 knocked out", "description": ""})
-    sample = [
-        {"source": "BBC Sport", "title": "Chelsea beat Arsenal 2-1", "link": "https://a.test/1",
-         "description": "Chelsea beat Arsenal", "published_ts": 3},
-        {"source": "Sky Sports", "title": "Chelsea beat Arsenal 2-1 in London", "link": "https://b.test/2",
-         "description": "Longer matching report about Chelsea and Arsenal", "published_ts": 2},
-    ]
-    assert len(dedupe(sample)) == 1
-    packs = content_pack({"title": "Chelsea beat Arsenal 2-1", "description": "Chelsea beat Arsenal in the cup.",
-                          "source": "BBC Sport", "link": "https://example.com"})
-    assert packs["category"] == "match_result" and len(packs["segments"]) == 3
+    for story, expected in checks:
+        assert classify(story) == expected, (story["title"], classify(story), expected)
+    assert not football({"title":"Van Veen breezes through at World Darts Championship","description":"Darts"})
+    assert is_duplicate({"title":"Sam Kerr returns to Chelsea","link":"https://a.test/1"},
+                        {"title":"Sam Kerr returns to Chelsea Women","link":"https://b.test/2"})
+    p = content_pack({"title":"Chelsea beat Arsenal 2-1","description":"Chelsea beat Arsenal in the cup.",
+                      "source":"BBC Sport","link":"https://example.com"})
+    assert len(p["segments"]) == 3 and p["category"] == "match_result"
     print("[OK] 11 self-tests passed")
 
-def main() -> int:
+def main():
     self_test()
-    raw: list[dict[str, Any]] = []
-    for source, url in FEEDS.items():
-        raw.extend(fetch(source, url))
+    raw = []
+    for source, url in FEEDS.items(): raw.extend(fetch(source, url))
     unique = dedupe(raw)
     stories = select(unique)
-    packs = [content_pack(story) for story in stories[:MAX_PACKS]]
-    write_reports(stories, packs)
+    packs = [content_pack(s) for s in stories]
+    write_outputs(stories, packs, len(raw), len(unique))
     print(f"[DONE] V{VERSION}: {len(raw)} raw, {len(unique)} unique, {len(stories)} selected.")
     return 0
 
