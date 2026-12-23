@@ -9,13 +9,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-VERSION = "4.4"
+VERSION = "4.5"
 TOP_CONTENT_PACKS = 10
 FEEDS = {
     "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
     "Sky Sports Football": "https://www.skysports.com/rss/12040",
 }
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.4)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.5)"}
 
 FOOTBALL_SIGNALS = (
     "football", "soccer", "premier league", "champions league", "europa league",
@@ -33,6 +33,40 @@ CLUB_SIGNALS = (
     "napoli", "roma", "ajax", "celtic", "rangers", "benfica", "porto",
     "sporting cp", "al-nassr", "al hilal", "inter miami",
 )
+# Common short names and aliases mapped to one canonical club name.
+CLUB_ALIASES = {
+    "arsenal": ("arsenal", "the gunners"),
+    "chelsea": ("chelsea",),
+    "liverpool": ("liverpool",),
+    "manchester united": ("manchester united", "man utd", "man united", "united"),
+    "manchester city": ("manchester city", "man city", "man. city", "city"),
+    "tottenham": ("tottenham", "spurs"),
+    "newcastle united": ("newcastle united", "newcastle"),
+    "aston villa": ("aston villa", "villa"),
+    "everton": ("everton",),
+    "west ham": ("west ham", "west ham united"),
+    "brighton": ("brighton", "brighton and hove albion"),
+    "crystal palace": ("crystal palace", "palace"),
+    "nottingham forest": ("nottingham forest", "nottm forest", "forest"),
+    "fulham": ("fulham",), "brentford": ("brentford",),
+    "leeds united": ("leeds united", "leeds"), "sunderland": ("sunderland",),
+    "barcelona": ("barcelona", "barca"), "real madrid": ("real madrid",),
+    "atletico madrid": ("atletico madrid", "atletico"),
+    "athletic club": ("athletic club", "athletic bilbao"),
+    "bayern munich": ("bayern munich", "bayern"),
+    "borussia dortmund": ("borussia dortmund", "dortmund"),
+    "bayer leverkusen": ("bayer leverkusen", "leverkusen"),
+    "paris saint-germain": ("paris saint-germain", "psg"),
+    "inter milan": ("inter milan", "inter"), "ac milan": ("ac milan",),
+    "juventus": ("juventus", "juve"), "napoli": ("napoli",),
+    "roma": ("roma", "as roma"), "ajax": ("ajax",), "celtic": ("celtic",),
+    "rangers": ("rangers",), "benfica": ("benfica",), "porto": ("porto",),
+    "sporting cp": ("sporting cp", "sporting lisbon"),
+    "al-nassr": ("al-nassr", "al nassr"), "al hilal": ("al hilal", "al-hilal"),
+    "inter miami": ("inter miami",), "ipswich town": ("ipswich", "ipswich town"),
+    "charlton athletic": ("charlton", "charlton athletic"),
+    "wolverhampton wanderers": ("wolves", "wolverhampton", "wolverhampton wanderers"),
+}
 NON_FOOTBALL_TERMS = (
     "darts", "pdc world", "premier league darts", "cricket", "ipl ",
     "indian premier league", "test match", "t20", "one-day international",
@@ -81,66 +115,78 @@ def is_football_story(title, description):
         return False
     if any(term in title_text for term in LOW_VALUE_HEADLINE_TERMS):
         return False
+    alias_terms = (alias for aliases in CLUB_ALIASES.values() for alias in aliases)
     return (
         any(term in title_text for term in FOOTBALL_SIGNALS)
         or any(term in title_text for term in CLUB_SIGNALS)
+        or any(re.search(r"(?<![a-z])" + re.escape(alias) + r"(?![a-z])", title.lower())
+               for alias in alias_terms)
     )
+
+def find_mentioned_teams(title):
+    """Return canonical club names found in a headline, avoiding alias double-counts."""
+    found = set()
+    lower = title.lower()
+    for canonical, aliases in CLUB_ALIASES.items():
+        for alias in aliases:
+            if re.search(r"(?<![a-z])" + re.escape(alias) + r"(?![a-z])", lower):
+                found.add(canonical)
+                break
+    # Keep older club signals that are not yet in the alias map.
+    for club in CLUB_SIGNALS:
+        if club not in CLUB_ALIASES and re.search(r"(?<![a-z])" + re.escape(club) + r"(?![a-z])", lower):
+            found.add(club)
+    return found
+
+
+def event_key(item):
+    """A conservative match key: only use it when two distinct clubs are named."""
+    teams = find_mentioned_teams(item.get("title", ""))
+    if len(teams) >= 2:
+        return "match:" + "|".join(sorted(teams))
+    return ""
+
 
 def classify_story(title, description):
     title_text = f" {title.lower()} "
 
-    if SCORE_RE.search(title):
-        return "match_result"
-
     if any(term in title_text for term in PREVIEW_TERMS):
         return "preview_prediction"
 
-    # Avoid classifying interview headlines as match results.
     interview_markers = (
-        " says ", " praises ", " questions ",
-        " admits ", " insists ", " reacts ",
-        " believes ", " reveals ", " on ",
+        " says ", " praises ", " questions ", " admits ", " insists ",
+        " reacts ", " believes ", " reveals ", " tells ",
+        " claims ", " feels ", " felt ",
     )
-
     quoted_or_interview = (
         title.lstrip().startswith(("'", '"', "“", "‘"))
         or any(marker in title_text for marker in interview_markers)
     )
+    if quoted_or_interview:
+        return "football_news_analysis"
 
-    mentioned_teams = [
-        club for club in CLUB_SIGNALS
-        if re.search(
-            r"(?<![a-z])" + re.escape(club) + r"(?![a-z])",
-            title.lower()
-        )
-    ]
+    if SCORE_RE.search(title):
+        return "match_result"
 
+    mentioned_teams = find_mentioned_teams(title)
     result_context = (
         r"\b(?:nets?|scores?)\s+(?:twice|two|three|\d+)\b",
         r"\b(?:put|puts)\s+\w+\s+past\b",
         r"\b(?:earn|earns)\s+(?:a\s+)?win\b",
         r"\b(?:sweep|sweeps|swept)\s+past\b",
-        r"\b(?:dismantle|dismantles|thrashed)\b",
-        r"\b(?:squander|squanders)\b.*\b(?:point|points|draw)\b",
+        r"\b(?:dismantle|dismantles|thrashed|thrash|thrashes)\b",
+        r"\b(?:squander|squanders|squandered)\b.*\b(?:point|points|draw|lead)\b",
+        r"\b(?:edge|edges|edged)\b.*\b(?:contest|win|victory|past)\b",
+        r"\b(?:withstand|withstands|withstood)\b.*\b(?:earn|earned|get|gets)\b",
+        r"\b(?:leave|leaves|left) it late\b.*\b(?:win|point|draw)\b",
     )
+    explicit_result = any(re.search(pattern, title, re.I) for pattern in result_context)
+    strong_result = any(pattern.search(title) for pattern in RESULT_PATTERNS)
 
-    explicit_result = any(
-        re.search(pattern, title, re.I)
-        for pattern in result_context
-    )
-
-    strong_result = any(
-        pattern.search(title)
-        for pattern in RESULT_PATTERNS
-    )
-
-    if not quoted_or_interview and (
-        (len(set(mentioned_teams)) >= 2 and
-         (strong_result or explicit_result))
-        or (len(set(mentioned_teams)) >= 1 and explicit_result)
-    ):
+    if len(mentioned_teams) >= 2 and (strong_result or explicit_result):
         return "match_result"
-
+    if len(mentioned_teams) >= 1 and explicit_result:
+        return "match_result"
     return "football_news_analysis"
 
 def extract_score(title, description):
@@ -207,7 +253,8 @@ def collect_news():
             print(f"Feed warning - {source}: {status['error']}")
         feed_status.append(status)
 
-    # Deduplicate exact links first, then near-identical headlines across feeds.
+    # Deduplicate exact links, similar headlines, and repeated result reports
+    # for the same two named clubs. News angles about one club are retained.
     unique, seen_links = [], set()
     for item in collected:
         link = item["link"]
@@ -215,11 +262,22 @@ def collect_news():
             continue
         if link:
             seen_links.add(link)
-        if any(token_similarity(item["title"], old["title"]) >= 0.55
-               or SequenceMatcher(None, title_key(item["title"]), title_key(old["title"])).ratio() >= 0.62
-               for old in unique):
-            continue
-        unique.append(item)
+        duplicate = False
+        current_event = event_key(item) if item["category"] == "match_result" else ""
+        for old in unique:
+            similar_title = (
+                token_similarity(item["title"], old["title"]) >= 0.55
+                or SequenceMatcher(None, title_key(item["title"]), title_key(old["title"])).ratio() >= 0.62
+            )
+            same_result_event = (
+                current_event and old["category"] == "match_result"
+                and event_key(old) == current_event
+            )
+            if similar_title or same_result_event:
+                duplicate = True
+                break
+        if not duplicate:
+            unique.append(item)
     return unique, feed_status
 
 def date_sort_key(item):
@@ -229,10 +287,20 @@ def date_sort_key(item):
         return 0
 
 def select_top_stories(items, limit=TOP_CONTENT_PACKS):
-    # Transparent selection: newest RSS publication time first.
-    # Low-value podcast/round-up headlines are excluded from video packs.
+    # Newest RSS items first, with a maximum of two packs per named match.
     eligible = [x for x in items if not any(t in x["title"].lower() for t in LOW_VALUE_HEADLINE_TERMS)]
-    return sorted(eligible, key=date_sort_key, reverse=True)[:limit]
+    ordered = sorted(eligible, key=date_sort_key, reverse=True)
+    selected, event_counts = [], {}
+    for item in ordered:
+        key = event_key(item) if item["category"] == "match_result" else ""
+        if key and event_counts.get(key, 0) >= 2:
+            continue
+        selected.append(item)
+        if key:
+            event_counts[key] = event_counts.get(key, 0) + 1
+        if len(selected) >= limit:
+            break
+    return selected
 
 def build_content_pack(item):
     title = item["title"]
