@@ -9,13 +9,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-VERSION = "4.3"
+VERSION = "4.4"
 TOP_CONTENT_PACKS = 10
 FEEDS = {
     "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
     "Sky Sports Football": "https://www.skysports.com/rss/12040",
 }
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.3)"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AIFootballAutomation/4.4)"}
 
 FOOTBALL_SIGNALS = (
     "football", "soccer", "premier league", "champions league", "europa league",
@@ -88,17 +88,59 @@ def is_football_story(title, description):
 
 def classify_story(title, description):
     title_text = f" {title.lower()} "
+
     if SCORE_RE.search(title):
         return "match_result"
+
     if any(term in title_text for term in PREVIEW_TERMS):
         return "preview_prediction"
-    mentioned_teams = [club for club in CLUB_SIGNALS if club in title_text]
-    has_competition = any(term in title_text for term in FOOTBALL_SIGNALS)
-    # Require at least two identifiable clubs, or a club plus a strong
-    # competition signal, before interpreting a strong outcome verb as a result.
-    enough_context = len(mentioned_teams) >= 2 or (len(mentioned_teams) >= 1 and has_competition)
-    if enough_context and any(pattern.search(title) for pattern in RESULT_PATTERNS):
+
+    # Avoid classifying interview headlines as match results.
+    interview_markers = (
+        " says ", " praises ", " questions ",
+        " admits ", " insists ", " reacts ",
+        " believes ", " reveals ", " on ",
+    )
+
+    quoted_or_interview = (
+        title.lstrip().startswith(("'", '"', "“", "‘"))
+        or any(marker in title_text for marker in interview_markers)
+    )
+
+    mentioned_teams = [
+        club for club in CLUB_SIGNALS
+        if re.search(
+            r"(?<![a-z])" + re.escape(club) + r"(?![a-z])",
+            title.lower()
+        )
+    ]
+
+    result_context = (
+        r"\b(?:nets?|scores?)\s+(?:twice|two|three|\d+)\b",
+        r"\b(?:put|puts)\s+\w+\s+past\b",
+        r"\b(?:earn|earns)\s+(?:a\s+)?win\b",
+        r"\b(?:sweep|sweeps|swept)\s+past\b",
+        r"\b(?:dismantle|dismantles|thrashed)\b",
+        r"\b(?:squander|squanders)\b.*\b(?:point|points|draw)\b",
+    )
+
+    explicit_result = any(
+        re.search(pattern, title, re.I)
+        for pattern in result_context
+    )
+
+    strong_result = any(
+        pattern.search(title)
+        for pattern in RESULT_PATTERNS
+    )
+
+    if not quoted_or_interview and (
+        (len(set(mentioned_teams)) >= 2 and
+         (strong_result or explicit_result))
+        or (len(set(mentioned_teams)) >= 1 and explicit_result)
+    ):
         return "match_result"
+
     return "football_news_analysis"
 
 def extract_score(title, description):
