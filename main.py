@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Football Automation V4.12 - quality-filtered RSS football content preparation."""
+"""AI Football Automation V4.13 - verified-intent classification and safer football content preparation."""
 from __future__ import annotations
 import json, re
 from collections import Counter
@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit, urlunsplit
 
-VERSION = "4.12"
+VERSION = "4.13"
 MAX_STORIES = 10
 MAX_PER_SOURCE = 6
 OUT = Path("output")
@@ -31,6 +31,11 @@ TRANSFER = ("transfer","signing","signs for","signed for","joins","joined","deal
 RESULT = re.compile(r"\b(?:beat|beats|beaten|defeat|defeats|defeated|won|wins|win|lost|lose|draw|drew|held to a draw|thrashed|crushed|stunned|knocked out|eliminated|crash out|crashes out|crashed out|advance|advances|progress|progresses|edge|edges|see off|saw off|put .+ past)\b", re.I)
 ATTRIBUTION = re.compile(r"\b(?:says|said|tells|told|admits|admitted|reveals|revealed|warns|praises|backs|questions|responds|claims|speaks)\b", re.I)
 BROADCAST = ("live on sky","live on tv","broadcast","shown live","tv schedule","live coverage","televised")
+INJURY = ("injury","injured","injury setback","ruled out","ruled-out","out for","out until","sidelined","surgery","operation","fitness test","hamstring","knee ligament","ankle problem","concussion","return to action","return from injury")
+AWARD = ("highest honour","highest honor","honour","honor","awarded","award","receives award","receiving award","named in honours","new year honours","birthday honours","knighthood"," mbe ","obe ","cbe ")
+TRANSFER_INTENT = ("transfer","signing","signs for","signed for","joins","joined","deal agreed","bid","loan move","loan offer","offer turned down","contract extension","contract talks","new contract","extends stay","extend stay","transfer target","interest in","agrees deal","agree deal","linked with","monitoring","rejoin","re-join","re-sign","re sign","returns to","return to","gossip","paper talk","papers:","want amad return","consider move","considering","consider a move","set to join","weighing up","target","move for","move as","loan deal","loan bid","extends","signs new contract","sign a new contract","signs new")
+TRANSFER_ACTION = ("sign","signed","signs","joins","joined","rejoin","rejoined","re-sign","re-signed","deal","transfer","loan","bid","move","contract","extends","extension","target","interest","linked","consider","monitor","return")
+RESULT_CONTEXT = ("full time","final score","match report","won","wins","beat","beats","defeat","defeated","lost","loss","draw","drew","thrashed","crushed","stunned","knocked out","eliminated","put five past","put four past","put three past","put two past")
 
 def clean(s):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", s or "")).strip()
@@ -55,20 +60,40 @@ def clubs_in(text):
     return found
 def classify(story):
     title=clean(story.get("title","")); t,d=norm(title),norm(story.get("description","")); full=t+" "+d
-    if any(x in full for x in BROADCAST): return "fixture_broadcast"
-    has_transfer=any(x in full for x in TRANSFER)
-    if has_transfer:
-        # "loan offer turned down" is transfer reporting, not proof of a completed deal.
-        if any(x in full for x in ("offer turned down","loan offer","bid rejected")): return "transfer_news"
-        if any(x in full for x in RUMOUR): return "transfer_rumour"
-        if any(x in full for x in CONFIRMED): return "confirmed_transfer"
+    if any(x in full for x in INJURY):
+        return "injury_update"
+    if any(x in full for x in AWARD):
+        return "player_award"
+    if any(x in full for x in BROADCAST):
+        return "fixture_broadcast"
+    has_transfer=any(x in full for x in TRANSFER_INTENT)
+    if has_transfer and any(x in full for x in TRANSFER_ACTION):
+        if any(x in full for x in ("offer turned down","loan offer","bid rejected")):
+            return "transfer_news"
+        if any(x in full for x in RUMOUR):
+            return "transfer_rumour"
+        if any(x in full for x in CONFIRMED):
+            return "confirmed_transfer"
         return "transfer_news"
-    if any(x in full for x in PREVIEW): return "preview_prediction"
-    score=bool(re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b",t)); has_result=bool(RESULT.search(t))
-    if ATTRIBUTION.search(title) and not score: return "football_news_analysis"
-    if has_result and (score or len(clubs_in(t))>=2 or any(x in t for x in ("knocked out","eliminated","crash out","crashes out","crashed out"))): return "match_result"
-    if RESULT.search(d) and (len(clubs_in(t+" "+d))>=2 or score): return "match_result"
+    if any(x in full for x in PREVIEW):
+        return "preview_prediction"
+    score=bool(re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b",t))
+    title_has_result=bool(RESULT.search(t))
+    knockout=any(x in t for x in ("knocked out","eliminated","crash out","crashes out","crashed out"))
+    two_teams=len(clubs_in(t))>=2
+    if score and (two_teams or any(x in full for x in FOOTBALL_TERMS)):
+        return "match_result"
+    if title_has_result and (two_teams or knockout) and not ATTRIBUTION.search(title):
+        return "match_result"
+    desc_score=bool(re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b",d))
+    desc_result=bool(RESULT.search(d))
+    if (desc_score or desc_result) and len(clubs_in(t+" "+d))>=2:
+        if not any(x in t for x in ("dilemma","should","who should","is it time","inside ","analysis","reaction","strides","seek ","brilliant season","year")):
+            return "match_result"
+    if ATTRIBUTION.search(title):
+        return "football_news_analysis"
     return "football_news_analysis"
+
 def canonical(url):
     try:
         p=urlsplit(url); return urlunsplit((p.scheme.lower(),p.netloc.lower(),p.path.rstrip("/"),"",""))
@@ -103,15 +128,15 @@ def dedupe(items):
         if not any(is_duplicate(item,old) for old in keep): keep.append(item)
     return keep
 NON_NEWS = (
-    "football christmas quiz", "take the", "quiz", "tell us your stories",
+    "football christmas quiz", "quiz", "tell us your stories",
     "cult heroes", "year in", "year's", "year of", "light-hearted",
     "team-mates", "teammates", "firsts", "who is first", "who would be first",
     "best moments", "look back", "your stories", "fan stories",
 )
 CATEGORY_PRIORITY = {
     "match_result": 0, "confirmed_transfer": 1, "transfer_news": 2,
-    "transfer_rumour": 3, "preview_prediction": 4,
-    "fixture_broadcast": 5, "football_news_analysis": 6,
+    "injury_update": 3, "transfer_rumour": 4, "preview_prediction": 5,
+    "fixture_broadcast": 6, "football_news_analysis": 7, "player_award": 8,
 }
 
 def is_editorial_noise(story):
@@ -140,25 +165,28 @@ def select(items):
     return chosen
 def content_pack(story):
     title,desc=clean(story.get("title","")),clean(story.get("description","")); category=classify(story)
-    if category=="match_result":
-        opening="Match result: "+title; tags="#Football #MatchResult #FootballNews #FootballShorts"; fallback="The reported result is the key takeaway. Check the linked source for the full match report."
-    elif category in ("confirmed_transfer","transfer_rumour","transfer_news"):
-        labels={"confirmed_transfer":"Confirmed transfer update","transfer_rumour":"Transfer rumour update","transfer_news":"Transfer news update"}
-        opening=labels[category]+": "+title; tags="#Football #TransferNews #FootballShorts"
-        fallback={"confirmed_transfer":"The source presents this as an official or completed move. Check the report for the contract and registration details.","transfer_rumour":"This is reported transfer interest, not confirmation of a completed deal.","transfer_news":"This is a transfer-related report. The feed does not establish that a deal is complete."}[category]
-    elif category=="preview_prediction":
-        opening="Match preview: "+title; tags="#Football #MatchPreview #FootballNews #FootballShorts"; fallback="This is a preview, not a confirmed result. Check team news before kick-off."
-    elif category=="fixture_broadcast":
-        opening="Fixture broadcast update: "+title; tags="#Football #Fixtures #FootballNews #FootballShorts"; fallback="This update is about where fixtures will be shown, not a change to the match result."
-    else:
-        opening=title; tags="#Football #FootballNews #Soccer #FootballShorts"; fallback="The RSS feed summary is limited. Check the original report for verified details."
-    sentences=re.split(r"(?<=[.!?])\s+",desc) if desc else []; details=[x.strip() for x in sentences if x.strip()]
+    templates={
+      "match_result":("Match result: "+title,"#Football #MatchResult #FootballNews #FootballShorts","The RSS summary does not provide enough verified detail for another factual segment. Check the linked match report."),
+      "confirmed_transfer":("Confirmed transfer update: "+title,"#Football #TransferNews #FootballShorts","The feed describes a completed signing or contract update. Verify the club announcement and registration details before publishing."),
+      "transfer_rumour":("Transfer rumour update: "+title,"#Football #TransferRumours #FootballShorts","This is reported interest or speculation, not confirmation of a completed deal."),
+      "transfer_news":("Transfer news update: "+title,"#Football #TransferNews #FootballShorts","This is transfer-related reporting, but the feed does not establish that a deal is complete."),
+      "injury_update":("Injury update: "+title,"#Football #InjuryUpdate #FootballNews #FootballShorts","The feed reports an injury or fitness issue. Check the original report for the player's expected return and latest medical update."),
+      "player_award":("Football award update: "+title,"#Football #FootballNews #FootballShorts","This is an award or recognition story, not a transfer. Check the source for the award details."),
+      "preview_prediction":("Match preview: "+title,"#Football #MatchPreview #FootballNews #FootballShorts","This is a preview, not a confirmed result. Check team news before kick-off."),
+      "fixture_broadcast":("Fixture broadcast update: "+title,"#Football #Fixtures #FootballNews #FootballShorts","This update is about where fixtures will be shown, not a change to the match result."),
+      "football_news_analysis":(title,"#Football #FootballNews #Soccer #FootballShorts","The RSS summary is limited. Check the original report for verified details."),
+    }
+    opening,tags,fallback=templates.get(category,templates["football_news_analysis"])
+    sentences=re.split(r"(?<=[.!?])\s+",desc) if desc else []
+    details=[x.strip() for x in sentences if x.strip()]
     detail1=details[0] if details else "The RSS feed provides the headline but no additional summary details."
     detail2=" ".join(details[1:]).strip() if len(details)>1 else fallback
-    return {"category":category,"title":title,"source":story.get("source",""),"source_url":story.get("link",""),"description":desc,"video_length":"30 seconds","segments":[{"time":"0-10 sec","voiceover":opening[:450]},{"time":"10-20 sec","voiceover":detail1[:450]},{"time":"20-30 sec","voiceover":detail2[:450]}],"caption":title+"\n\nFollow for more football updates.","hashtags":tags,"verification_note":"Rule-based script from RSS title/description only. If the final segment is a fallback, it is contextual guidance, not a reported fact. Verify the original source before publishing."}
+    if norm(detail2)==norm(detail1): detail2=fallback
+    return {"category":category,"title":title,"source":story.get("source",""),"source_url":story.get("link",""),"description":desc,"video_length":"30 seconds","segments":[{"time":"0-10 sec","voiceover":opening[:450]},{"time":"10-20 sec","voiceover":detail1[:450]},{"time":"20-30 sec","voiceover":detail2[:450]}],"caption":title+"\n\nFollow for more football updates.","hashtags":tags,"verification_note":"Rule-based script from RSS title/description only. No external match verification or AI-generated reporting is performed. Verify the original source before publishing; the final segment may be contextual guidance rather than a reported fact."}
+
 def fetch(source,url):
     try:
-        req=Request(url,headers={"User-Agent":"AI-Football-Automation/4.12"})
+        req=Request(url,headers={"User-Agent":"AI-Football-Automation/4.13"})
         with urlopen(req,timeout=20) as response: root=ET.fromstring(response.read())
     except Exception as e:
         print(f"[WARN] {source} feed unavailable: {e}"); return []
@@ -196,6 +224,12 @@ def self_test():
       ({"title":"Premier League fixtures and predictions","description":"Preview and predictions."},"preview_prediction"),
       ({"title":"Arsenal's clashes with Man Utd and Liverpool among games live on Sky in February","description":"Games will be shown live on Sky."},"fixture_broadcast"),
       ({"title":"Arsenal U21 and Crystal Palace U21 knocked out","description":"Both teams are eliminated."},"match_result"),
+      ({"title":"Rogers joins Bellingham in receiving council's highest honour","description":"Dudley Borough Council awards its highest honour to Halesowen-born footballer Morgan Rogers."},"player_award"),
+      ({"title":"Sunderland's Brobbey suffers significant injury setback","description":"Brian Brobbey has suffered a significant new injury that will delay his return."},"injury_update"),
+      ({"title":"Spurs make WSL strides as Man Utd seek forward power","description":"Tottenham have taken big strides as they close in the top three despite defeat when they met on Sunday."},"football_news_analysis"),
+      ({"title":"Man City put five past Everton to keep pressure on leaders Chelsea","description":"Manchester City produce a 5-1 win over Everton in the WSL."},"match_result"),
+      ({"title":"Chelsea announce Sam Kerr contract extension","description":"Chelsea confirm Sam Kerr has signed a new contract."},"confirmed_transfer"),
+      ({"title":"Oxford given January transfer fee restriction","description":"Oxford United cannot pay fees for new signings in January."},"transfer_news"),
     ]
     for story,expected in tests:
         actual=classify(story); assert actual==expected,(story["title"],actual,expected)
@@ -205,6 +239,10 @@ def self_test():
     assert is_duplicate(a,b)
     pack=content_pack({"title":"Chelsea beat Arsenal 2-1","description":"Chelsea beat Arsenal in the cup.","source":"BBC Sport","link":"https://example.com"})
     assert len(pack["segments"])==3 and pack["category"]=="match_result"
+    award_pack=content_pack({"title":"Rogers receives council honour","description":"Council awards Morgan Rogers.","source":"BBC","link":"https://example.com"})
+    injury_pack=content_pack({"title":"Brobbey suffers injury setback","description":"Brian Brobbey is injured.","source":"BBC","link":"https://example.com"})
+    assert "Transfer" not in award_pack["segments"][0]["voiceover"]
+    assert "Injury update" in injury_pack["segments"][0]["voiceover"]
     assert is_duplicate(
         {"title":"'Right place for me' - winger Gassama extends Rangers stay",
          "description":"Djeidi Gassama signs a new contract with Rangers.","link":"https://bbc.test/gassama"},
