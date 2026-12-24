@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Football Automation V4.11 - RSS collection and rule-based content preparation."""
+"""AI Football Automation V4.12 - quality-filtered RSS football content preparation."""
 from __future__ import annotations
 import json, re
 from collections import Counter
@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit, urlunsplit
 
-VERSION = "4.11"
+VERSION = "4.12"
 MAX_STORIES = 10
 MAX_PER_SOURCE = 6
 OUT = Path("output")
@@ -25,9 +25,9 @@ FOOTBALL_TERMS = ("football","soccer","premier league","champions league","europ
 OTHER_SPORTS = ("darts","snooker","formula 1","rugby","cricket","tennis","golf","boxing","nba","basketball","ice hockey")
 PREVIEW = ("preview","prediction","predictions","team news","predicted line-up","predicted lineup","fixture preview","who will win","starting xi")
 # Uncertain language takes precedence over completed-action words.
-RUMOUR = ("linked with","interested in","interest in","target","monitoring","considering","consider move","consider a move","could move","may sign","reportedly","rumour","rumor","talks over","wants to sign","want to sign","eyeing","gossip","paper talk","papers:","set to join","set to rejoin","set to re-sign","set to re sign","want amad return","want to re-sign","attracting interest","weighing up","loan interest","could join","may join","keen on")
-CONFIRMED = ("re-sign","re-signs","re-signed","has re-signed","have re-signed","re sign","re signs","re signed","has re signed","have re signed","rejoin","rejoins","rejoined","has rejoined","have rejoined","signs for","signed for","joins","joined","deal agreed","agreed deal","agree deal","agrees deal","completes move","completed move","officially","announces signing","announced signing","loan deal agreed","club confirms","confirm signing","confirmed signing","has signed","have signed","has joined","have joined","signs new deal")
-TRANSFER = ("transfer","signing","signs for","signed for","joins","joined","deal agreed","bid","loan move","loan offer","offer turned down","contract extension","contract talks","transfer target","interest in","agrees deal","agree deal","linked with","monitoring","rejoin","re-join","re-sign","re sign","returns to","return to","gossip","paper talk","papers:","want amad return","consider move","considering","consider a move","set to join","set to rejoin","weighing up","target","move for","move as","loan deal","loan bid")
+RUMOUR = ("linked with","interested in","interest in","target","monitoring","considering","consider move","consider a move","could move","may sign","reportedly","rumour","rumor","talks over","wants to sign","want to sign","eyeing","gossip","paper talk","papers:","set to join","set to rejoin","set to re-sign","set to re sign","want amad return","want to re-sign","attracting interest","weighing up","loan interest","could join","may join","keen on","covet","covets","could be on the move","set to sign","set to extend")
+CONFIRMED = ("re-sign","re-signs","re-signed","has re-signed","have re-signed","re sign","re signs","re signed","has re signed","have re signed","rejoin","rejoins","rejoined","has rejoined","have rejoined","signs for","signed for","joins","joined","deal agreed","agreed deal","agree deal","agrees deal","completes move","completed move","officially","announces signing","announced signing","loan deal agreed","club confirms","confirm signing","confirmed signing","has signed","have signed","has joined","have joined","signs new deal","signs new","signs a new contract","signs new contract","extends stay","extends his stay","extends her stay","extends their stay","has extended","have extended","new contract agreed")
+TRANSFER = ("transfer","signing","signs for","signed for","joins","joined","deal agreed","bid","loan move","loan offer","offer turned down","contract extension","contract talks","new contract","extends stay","extend stay","transfer target","interest in","agrees deal","agree deal","linked with","monitoring","rejoin","re-join","re-sign","re sign","returns to","return to","gossip","paper talk","papers:","want amad return","consider move","considering","consider a move","set to join","set to rejoin","weighing up","target","move for","move as","loan deal","loan bid","extends","extend","new contract","signs new contract","sign a new contract","signs new")
 RESULT = re.compile(r"\b(?:beat|beats|beaten|defeat|defeats|defeated|won|wins|win|lost|lose|draw|drew|held to a draw|thrashed|crushed|stunned|knocked out|eliminated|crash out|crashes out|crashed out|advance|advances|progress|progresses|edge|edges|see off|saw off|put .+ past)\b", re.I)
 ATTRIBUTION = re.compile(r"\b(?:says|said|tells|told|admits|admitted|reveals|revealed|warns|praises|backs|questions|responds|claims|speaks)\b", re.I)
 BROADCAST = ("live on sky","live on tv","broadcast","shown live","tv schedule","live coverage","televised")
@@ -84,7 +84,7 @@ def person_tokens(text):
     return {w.lower() for w in words if w not in stop and len(w)>2}
 def is_transfer_story(story):
     text=norm(story.get("title","")+" "+story.get("description",""))
-    return any(x in text for x in TRANSFER)
+    return any(x in text for x in TRANSFER) or any(x in text for x in ("extends stay","new contract","signs new contract","contract extension"))
 def is_duplicate(a,b):
     ua,ub=canonical(a.get("link","")),canonical(b.get("link",""))
     if ua and ua==ub: return True
@@ -102,14 +102,41 @@ def dedupe(items):
     for item in sorted(items,key=lambda x:(len(x.get("description","")),x.get("published_ts",0)),reverse=True):
         if not any(is_duplicate(item,old) for old in keep): keep.append(item)
     return keep
+NON_NEWS = (
+    "football christmas quiz", "take the", "quiz", "tell us your stories",
+    "cult heroes", "year in", "year's", "year of", "light-hearted",
+    "team-mates", "teammates", "firsts", "who is first", "who would be first",
+    "best moments", "look back", "your stories", "fan stories",
+)
+CATEGORY_PRIORITY = {
+    "match_result": 0, "confirmed_transfer": 1, "transfer_news": 2,
+    "transfer_rumour": 3, "preview_prediction": 4,
+    "fixture_broadcast": 5, "football_news_analysis": 6,
+}
+
+def is_editorial_noise(story):
+    title = norm(story.get("title", ""))
+    desc = norm(story.get("description", ""))
+    combined = title + " " + desc
+    return any(norm(term) in combined for term in NON_NEWS)
+
 def select(items):
-    eligible=sorted((x for x in items if football(x)),key=lambda x:x.get("published_ts",0),reverse=True)
-    chosen=[]; counts=Counter()
+    # Filter low-value engagement/quiz/round-up posts, then prioritize factual news.
+    eligible = [x for x in items if football(x) and not is_editorial_noise(x)]
+    eligible.sort(key=lambda x: (
+        CATEGORY_PRIORITY.get(classify(x), 9),
+        -x.get("published_ts", 0),
+        -len(clean(x.get("description", "")))
+    ))
+    chosen, counts = [], Counter()
     for x in eligible:
-        source=x.get("source","Unknown")
-        if counts[source]>=MAX_PER_SOURCE or any(is_duplicate(x,old) for old in chosen): continue
-        chosen.append(x); counts[source]+=1
-        if len(chosen)>=MAX_STORIES: break
+        source = x.get("source", "Unknown")
+        if counts[source] >= MAX_PER_SOURCE or any(is_duplicate(x, old) for old in chosen):
+            continue
+        chosen.append(x)
+        counts[source] += 1
+        if len(chosen) >= MAX_STORIES:
+            break
     return chosen
 def content_pack(story):
     title,desc=clean(story.get("title","")),clean(story.get("description","")); category=classify(story)
@@ -131,7 +158,7 @@ def content_pack(story):
     return {"category":category,"title":title,"source":story.get("source",""),"source_url":story.get("link",""),"description":desc,"video_length":"30 seconds","segments":[{"time":"0-10 sec","voiceover":opening[:450]},{"time":"10-20 sec","voiceover":detail1[:450]},{"time":"20-30 sec","voiceover":detail2[:450]}],"caption":title+"\n\nFollow for more football updates.","hashtags":tags,"verification_note":"Rule-based script from RSS title/description only. If the final segment is a fallback, it is contextual guidance, not a reported fact. Verify the original source before publishing."}
 def fetch(source,url):
     try:
-        req=Request(url,headers={"User-Agent":"AI-Football-Automation/4.11"})
+        req=Request(url,headers={"User-Agent":"AI-Football-Automation/4.12"})
         with urlopen(req,timeout=20) as response: root=ET.fromstring(response.read())
     except Exception as e:
         print(f"[WARN] {source} feed unavailable: {e}"); return []
@@ -157,6 +184,9 @@ def write_outputs(stories,packs,raw_count,unique_count):
     print(f"[OK] Wrote four V{VERSION} reports to {OUT}/")
 def self_test():
     tests=[
+      ({"title":"'Right place for me' - winger Gassama extends Rangers stay","description":"Djeidi Gassama signs a new contract with Rangers, keeping the winger at Ibrox until the summer of 2030."},"confirmed_transfer"),
+      ({"title":"Scot Prem latest: Gassama signs new long-term Rangers deal","description":""},"confirmed_transfer"),
+      ({"title":"Serie A interest in Hibs forward Elding - gossip","description":"Serie A club covet Hibs' top scorer and Celtic goalkeeper could be on the move..."},"transfer_rumour"),
       ({"title":"Chelsea re-sign Australia striker Sam Kerr from Gotham FC on a three-and-a-half year deal","description":"Chelsea re-sign Australia striker Sam Kerr from Gotham FC on a three-and-a-half year deal."},"confirmed_transfer"),
       ({"title":"Man Utd consider Toney move as January striker search intensifies","description":"Manchester United are considering a January move for England striker Ivan Toney."},"transfer_rumour"),
       ({"title":"Forest latest: Norwich loan offer for goalkeeper turned down","description":"Norwich's loan offer for the goalkeeper has been turned down."},"transfer_news"),
@@ -175,8 +205,19 @@ def self_test():
     assert is_duplicate(a,b)
     pack=content_pack({"title":"Chelsea beat Arsenal 2-1","description":"Chelsea beat Arsenal in the cup.","source":"BBC Sport","link":"https://example.com"})
     assert len(pack["segments"])==3 and pack["category"]=="match_result"
-    assert len(tests)+3==12
-    print("[OK] 12 self-tests passed")
+    assert is_duplicate(
+        {"title":"'Right place for me' - winger Gassama extends Rangers stay",
+         "description":"Djeidi Gassama signs a new contract with Rangers.","link":"https://bbc.test/gassama"},
+        {"title":"Scot Prem latest: Gassama signs new long-term Rangers deal",
+         "description":"","link":"https://sky.test/gassama"})
+    assert is_editorial_noise({"title":"Take the Sky Sports football Christmas quiz!","description":"Test your knowledge."})
+    assert is_editorial_noise({"title":"Premier League cult heroes - tell us your stories","description":"Remembered 10 great players."})
+    filtered = select([
+        {"title":"Take the Sky Sports football Christmas quiz!","description":"Premier League quiz","source":"Sky Sports","published_ts":20},
+        {"title":"Chelsea re-sign Australia striker Sam Kerr","description":"Chelsea confirm the deal.","source":"BBC Sport","published_ts":10},
+    ])
+    assert len(filtered)==1 and classify(filtered[0])=="confirmed_transfer"
+    print(f"[OK] {len(tests)+7} self-tests passed")
 def main():
     self_test(); raw=[]
     for source,url in FEEDS.items(): raw.extend(fetch(source,url))
