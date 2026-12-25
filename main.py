@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Football Automation V4.13 - verified-intent classification and safer football content preparation."""
+"""AI Football Automation V4.14 - freshness filtering and precise transfer-intent classification."""
 from __future__ import annotations
 import json, re
 from collections import Counter
@@ -11,15 +11,16 @@ from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit, urlunsplit
 
-VERSION = "4.13"
+VERSION = "4.14"
 MAX_STORIES = 10
 MAX_PER_SOURCE = 6
+MAX_STORY_AGE_DAYS = 14
 OUT = Path("output")
 FEEDS = {
     "BBC Sport": "https://feeds.bbci.co.uk/sport/football/rss.xml",
     "Sky Sports": "https://www.skysports.com/rss/12040",
 }
-CLUBS = ["arsenal","aston villa","villa","bournemouth","brentford","brighton","burnley","chelsea","crystal palace","everton","fulham","leeds united","liverpool","manchester city","man city","manchester united","man utd","newcastle","nottingham forest","sunderland","tottenham","west ham","wolves","barcelona","real madrid","atletico madrid","real betis","sevilla","bayern munich","borussia dortmund","bayer leverkusen","rb leipzig","ac milan","juventus","napoli","roma","psg","paris saint-germain","celtic","rangers","inter miami","inter milan"]
+CLUBS = ["arsenal","aston villa","villa","bournemouth","brentford","brighton","burnley","chelsea","crystal palace","everton","fulham","leeds united","liverpool","manchester city","man city","manchester united","man utd","newcastle","nottingham forest","forest","sunderland","tottenham","west ham","wolves","barcelona","real madrid","atletico madrid","real betis","sevilla","bayern munich","borussia dortmund","bayer leverkusen","rb leipzig","ac milan","juventus","napoli","roma","psg","paris saint-germain","celtic","rangers","inter miami","inter milan"]
 CLUB_ALIASES = {"man utd":"manchester united","manchester united":"manchester united","man city":"manchester city","manchester city":"manchester city","villa":"aston villa","aston villa":"aston villa","psg":"paris saint-germain","paris saint-germain":"paris saint-germain"}
 FOOTBALL_TERMS = ("football","soccer","premier league","champions league","europa league","conference league","fa cup","carabao cup","la liga","serie a","bundesliga","ligue 1","world cup","copa america","afcon","fifa","uefa","goalkeeper","striker","midfielder","defender","hat-trick","hat trick","red card","yellow card","offside","clean sheet","women's super league","wsl","u21","under-21","under 21")
 OTHER_SPORTS = ("darts","snooker","formula 1","rugby","cricket","tennis","golf","boxing","nba","basketball","ice hockey")
@@ -31,6 +32,7 @@ TRANSFER = ("transfer","signing","signs for","signed for","joins","joined","deal
 RESULT = re.compile(r"\b(?:beat|beats|beaten|defeat|defeats|defeated|won|wins|win|lost|lose|draw|drew|held to a draw|thrashed|crushed|stunned|knocked out|eliminated|crash out|crashes out|crashed out|advance|advances|progress|progresses|edge|edges|see off|saw off|put .+ past)\b", re.I)
 ATTRIBUTION = re.compile(r"\b(?:says|said|tells|told|admits|admitted|reveals|revealed|warns|praises|backs|questions|responds|claims|speaks)\b", re.I)
 BROADCAST = ("live on sky","live on tv","broadcast","shown live","tv schedule","live coverage","televised")
+FINANCIAL_RESTRICTION = ("transfer fee restriction","transfer restrictions","transfer embargo","embargo on transfers","cannot pay fees","unable to pay transfer fees","financial restrictions on transfers","registration embargo")
 INJURY = ("injury","injured","injury setback","ruled out","ruled-out","out for","out until","sidelined","surgery","operation","fitness test","hamstring","knee ligament","ankle problem","concussion","return to action","return from injury")
 AWARD = ("highest honour","highest honor","honour","honor","awarded","award","receives award","receiving award","named in honours","new year honours","birthday honours","knighthood"," mbe ","obe ","cbe ")
 TRANSFER_INTENT = ("transfer","signing","signs for","signed for","joins","joined","deal agreed","bid","loan move","loan offer","offer turned down","contract extension","contract talks","new contract","extends stay","extend stay","transfer target","interest in","agrees deal","agree deal","linked with","monitoring","rejoin","re-join","re-sign","re sign","returns to","return to","gossip","paper talk","papers:","want amad return","consider move","considering","consider a move","set to join","weighing up","target","move for","move as","loan deal","loan bid","extends","signs new contract","sign a new contract","signs new")
@@ -60,14 +62,29 @@ def clubs_in(text):
     return found
 def classify(story):
     title=clean(story.get("title","")); t,d=norm(title),norm(story.get("description","")); full=t+" "+d
+    # Specific non-transfer events must win before broad football/transfer language.
     if any(x in full for x in INJURY):
         return "injury_update"
     if any(x in full for x in AWARD):
         return "player_award"
     if any(x in full for x in BROADCAST):
         return "fixture_broadcast"
+    if any(x in full for x in FINANCIAL_RESTRICTION):
+        return "club_financial_news"
+    # A transfer label requires a concrete action, named club/player context,
+    # or explicit transfer-reporting phrase; "transfer window" alone is not enough.
     has_transfer=any(x in full for x in TRANSFER_INTENT)
-    if has_transfer and any(x in full for x in TRANSFER_ACTION):
+    transfer_context=bool(clubs_in(full)) and bool(person_tokens(title+" "+story.get("description","")))
+    # A clearly stated loan-offer decision is transfer news even when the RSS
+    # headline omits the player's name (e.g. "Norwich loan offer for goalkeeper turned down").
+    loan_offer_decision = (
+        any(x in full for x in ("loan offer", "loan bid"))
+        and any(x in full for x in ("turned down", "rejected", "accepted", "made"))
+        and any(x in full for x in ("goalkeeper", "keeper", "player", "loan"))
+    )
+    if loan_offer_decision:
+        return "transfer_news"
+    if has_transfer and transfer_context:
         if any(x in full for x in ("offer turned down","loan offer","bid rejected")):
             return "transfer_news"
         if any(x in full for x in RUMOUR):
@@ -77,7 +94,7 @@ def classify(story):
         return "transfer_news"
     if any(x in full for x in PREVIEW):
         return "preview_prediction"
-    score=bool(re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b",t))
+    score=bool(re.search(r"\\b\\d{1,2}\\s*[-–:]\\s*\\d{1,2}\\b",t))
     title_has_result=bool(RESULT.search(t))
     knockout=any(x in t for x in ("knocked out","eliminated","crash out","crashes out","crashed out"))
     two_teams=len(clubs_in(t))>=2
@@ -85,7 +102,7 @@ def classify(story):
         return "match_result"
     if title_has_result and (two_teams or knockout) and not ATTRIBUTION.search(title):
         return "match_result"
-    desc_score=bool(re.search(r"\b\d{1,2}\s*[-–:]\s*\d{1,2}\b",d))
+    desc_score=bool(re.search(r"\\b\\d{1,2}\\s*[-–:]\\s*\\d{1,2}\\b",d))
     desc_result=bool(RESULT.search(d))
     if (desc_score or desc_result) and len(clubs_in(t+" "+d))>=2:
         if not any(x in t for x in ("dilemma","should","who should","is it time","inside ","analysis","reaction","strides","seek ","brilliant season","year")):
@@ -131,12 +148,13 @@ NON_NEWS = (
     "football christmas quiz", "quiz", "tell us your stories",
     "cult heroes", "year in", "year's", "year of", "light-hearted",
     "team-mates", "teammates", "firsts", "who is first", "who would be first",
-    "best moments", "look back", "your stories", "fan stories",
+    "best moments", "look back", "your stories", "fan stories", "life as a wag", "all done deals", "transfer window",
+    "shortlist to capitalise", "inside the transfer window",
 )
 CATEGORY_PRIORITY = {
     "match_result": 0, "confirmed_transfer": 1, "transfer_news": 2,
     "injury_update": 3, "transfer_rumour": 4, "preview_prediction": 5,
-    "fixture_broadcast": 6, "football_news_analysis": 7, "player_award": 8,
+    "fixture_broadcast": 6, "football_news_analysis": 7, "player_award": 8, "club_financial_news": 9,
 }
 
 def is_editorial_noise(story):
@@ -146,10 +164,15 @@ def is_editorial_noise(story):
     return any(norm(term) in combined for term in NON_NEWS)
 
 def select(items):
+    # Exclude stale RSS backlog so old seasonal transfer features do not crowd out current news.
+    now = datetime.now(timezone.utc).timestamp()
+    cutoff = now - MAX_STORY_AGE_DAYS * 86400
+    fresh = [x for x in items if not x.get("published_ts") or x.get("published_ts", 0) >= cutoff]
     # Filter low-value engagement/quiz/round-up posts, then prioritize factual news.
-    eligible = [x for x in items if football(x) and not is_editorial_noise(x)]
+    eligible = [x for x in fresh if football(x) and not is_editorial_noise(x)]
     eligible.sort(key=lambda x: (
         CATEGORY_PRIORITY.get(classify(x), 9),
+        0 if x.get("published_ts") else 1,
         -x.get("published_ts", 0),
         -len(clean(x.get("description", "")))
     ))
@@ -172,6 +195,7 @@ def content_pack(story):
       "transfer_news":("Transfer news update: "+title,"#Football #TransferNews #FootballShorts","This is transfer-related reporting, but the feed does not establish that a deal is complete."),
       "injury_update":("Injury update: "+title,"#Football #InjuryUpdate #FootballNews #FootballShorts","The feed reports an injury or fitness issue. Check the original report for the player's expected return and latest medical update."),
       "player_award":("Football award update: "+title,"#Football #FootballNews #FootballShorts","This is an award or recognition story, not a transfer. Check the source for the award details."),
+      "club_financial_news":("Club finance update: "+title,"#Football #ClubNews #FootballBusiness #FootballShorts","This concerns a club's financial or registration restrictions, not a completed player transfer. Check the league statement for the exact conditions."),
       "preview_prediction":("Match preview: "+title,"#Football #MatchPreview #FootballNews #FootballShorts","This is a preview, not a confirmed result. Check team news before kick-off."),
       "fixture_broadcast":("Fixture broadcast update: "+title,"#Football #Fixtures #FootballNews #FootballShorts","This update is about where fixtures will be shown, not a change to the match result."),
       "football_news_analysis":(title,"#Football #FootballNews #Soccer #FootballShorts","The RSS summary is limited. Check the original report for verified details."),
@@ -182,11 +206,13 @@ def content_pack(story):
     detail1=details[0] if details else "The RSS feed provides the headline but no additional summary details."
     detail2=" ".join(details[1:]).strip() if len(details)>1 else fallback
     if norm(detail2)==norm(detail1): detail2=fallback
+    # Never invent another match/transfer fact when the RSS summary is short.
+    # Keep the final segment specific to the story category and clearly framed as verification guidance.
     return {"category":category,"title":title,"source":story.get("source",""),"source_url":story.get("link",""),"description":desc,"video_length":"30 seconds","segments":[{"time":"0-10 sec","voiceover":opening[:450]},{"time":"10-20 sec","voiceover":detail1[:450]},{"time":"20-30 sec","voiceover":detail2[:450]}],"caption":title+"\n\nFollow for more football updates.","hashtags":tags,"verification_note":"Rule-based script from RSS title/description only. No external match verification or AI-generated reporting is performed. Verify the original source before publishing; the final segment may be contextual guidance rather than a reported fact."}
 
 def fetch(source,url):
     try:
-        req=Request(url,headers={"User-Agent":"AI-Football-Automation/4.13"})
+        req=Request(url,headers={"User-Agent":"AI-Football-Automation/4.14"})
         with urlopen(req,timeout=20) as response: root=ET.fromstring(response.read())
     except Exception as e:
         print(f"[WARN] {source} feed unavailable: {e}"); return []
@@ -218,6 +244,8 @@ def self_test():
       ({"title":"Chelsea re-sign Australia striker Sam Kerr from Gotham FC on a three-and-a-half year deal","description":"Chelsea re-sign Australia striker Sam Kerr from Gotham FC on a three-and-a-half year deal."},"confirmed_transfer"),
       ({"title":"Man Utd consider Toney move as January striker search intensifies","description":"Manchester United are considering a January move for England striker Ivan Toney."},"transfer_rumour"),
       ({"title":"Forest latest: Norwich loan offer for goalkeeper turned down","description":"Norwich's loan offer for the goalkeeper has been turned down."},"transfer_news"),
+      ({"title":"Norwich loan offer for goalkeeper turned down","description":"The club's loan offer for the goalkeeper has been rejected."},"transfer_news"),
+      ({"title":"Goalkeeper loan bid rejected","description":"A loan bid for the goalkeeper was turned down."},"transfer_news"),
       ({"title":"Sam Kerr set to rejoin Chelsea","description":"Sam Kerr is reportedly set to return to Chelsea."},"transfer_rumour"),
       ({"title":"Man City put five past Everton","description":"Manchester City beat Everton 5-0."},"match_result"),
       ({"title":"Emery praises Villa spirit after Chelsea win","description":"Unai Emery praised the players."},"football_news_analysis"),
@@ -229,7 +257,7 @@ def self_test():
       ({"title":"Spurs make WSL strides as Man Utd seek forward power","description":"Tottenham have taken big strides as they close in the top three despite defeat when they met on Sunday."},"football_news_analysis"),
       ({"title":"Man City put five past Everton to keep pressure on leaders Chelsea","description":"Manchester City produce a 5-1 win over Everton in the WSL."},"match_result"),
       ({"title":"Chelsea announce Sam Kerr contract extension","description":"Chelsea confirm Sam Kerr has signed a new contract."},"confirmed_transfer"),
-      ({"title":"Oxford given January transfer fee restriction","description":"Oxford United cannot pay fees for new signings in January."},"transfer_news"),
+      ({"title":"Oxford given January transfer fee restriction","description":"Oxford United cannot pay fees for new signings in January."},"club_financial_news"),
     ]
     for story,expected in tests:
         actual=classify(story); assert actual==expected,(story["title"],actual,expected)
@@ -250,12 +278,23 @@ def self_test():
          "description":"","link":"https://sky.test/gassama"})
     assert is_editorial_noise({"title":"Take the Sky Sports football Christmas quiz!","description":"Test your knowledge."})
     assert is_editorial_noise({"title":"Premier League cult heroes - tell us your stories","description":"Remembered 10 great players."})
+    assert is_editorial_noise({"title":"All done deals from September-December 2026","description":"Signings and departures across the leagues."})
+    assert is_editorial_noise({"title":"Life as a Wag in the transfer window","description":"A feature about footballers' families."})
+    assert classify({"title":"All done deals from September-December 2026","description":"Signings and departures in the transfer window."}) == "football_news_analysis"
+    assert classify({"title":"Oxford given January transfer fee restriction","description":"Oxford United cannot pay fees for new signings in January."}) == "club_financial_news"
+    assert classify({"title":"Arsenal had more than 20 players on shortlist to capitalise on title win","description":"Arsenal want to strengthen their squad this summer."}) == "football_news_analysis"
+    assert classify({"title":"Life as a Wag in the transfer window","description":"What is life like for footballers' families during the transfer window?"}) == "football_news_analysis"
     filtered = select([
-        {"title":"Take the Sky Sports football Christmas quiz!","description":"Premier League quiz","source":"Sky Sports","published_ts":20},
-        {"title":"Chelsea re-sign Australia striker Sam Kerr","description":"Chelsea confirm the deal.","source":"BBC Sport","published_ts":10},
+        {"title":"Take the Sky Sports football Christmas quiz!","description":"Premier League quiz","source":"Sky Sports","published_ts":datetime.now(timezone.utc).timestamp()},
+        {"title":"Chelsea re-sign Australia striker Sam Kerr","description":"Chelsea confirm the deal.","source":"BBC Sport","published_ts":datetime.now(timezone.utc).timestamp()-60},
     ])
     assert len(filtered)==1 and classify(filtered[0])=="confirmed_transfer"
-    print(f"[OK] {len(tests)+7} self-tests passed")
+    # Freshness filter regression: old feed backlog must not displace current items.
+    recent = {"title":"Chelsea beat Arsenal 2-1","description":"Chelsea beat Arsenal.","source":"BBC Sport","published_ts":datetime.now(timezone.utc).timestamp()}
+    stale = {"title":"Old transfer story: player joins Arsenal","description":"Arsenal sign a player.","source":"BBC Sport","published_ts":datetime.now(timezone.utc).timestamp()-45*86400}
+    picked = select([recent, stale])
+    assert len(picked)==1 and picked[0]["title"]==recent["title"]
+    print(f"[OK] {len(tests)+15} self-tests passed")
 def main():
     self_test(); raw=[]
     for source,url in FEEDS.items(): raw.extend(fetch(source,url))
